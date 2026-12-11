@@ -899,6 +899,15 @@ export async function createPerDayDashboardOffset(
   await utils.sleep(20000);
   let patientCounter = 0;
 
+  // Anchor the end of period2 at UTC midnight (as createSMBGDashboardOffset does) so every
+  // uploaded day is a whole UTC day. Without this the end is an arbitrary wall-clock time,
+  // making the first/last days partial; the dashboard buckets by UTC day, so those partial
+  // days make the day-bucketed percentages wobble around category thresholds and the same
+  // scenario can land in different dashboard sections from one run to the next. Computed
+  // once here so every patient shares the exact same (midnight-aligned) day boundaries.
+  const end = new Date(Date.now() - offsetTimeMinutes * 60000);
+  end.setUTCHours(0, 0, 0, 0);
+
   for (const key in tirCounts) {
     for (let i = 0; i < tirCounts[key]; i++) {
       const period1 = tirLookup[key].period1 as TirData4;
@@ -908,7 +917,7 @@ export async function createPerDayDashboardOffset(
       // where period2 begins so the two windows are adjacent.
       const period1Days = period1.cbgCounts.length;
       const period2Days = period2.cbgCounts.length;
-      const end2 = new Date(Date.now() - offsetTimeMinutes * 60000);
+      const end2 = new Date(end.getTime());
       const start2 = new Date(end2.getTime() - 1440 * period2Days * 60000);
       const end1 = new Date(start2.getTime());
       const start1 = new Date(end1.getTime() - 1440 * period1Days * 60000);
@@ -940,6 +949,312 @@ export async function createPerDayDashboardOffset(
       patientCounter++;
     }
   }
+}
+
+// ===========================================================================
+// Sort-order ("force-rank") scenarios — used by playwright-dashboard-tests
+// dashboards15 (PROD-300 "force-ranked categories" / WEB-4460 "TIDE V1.5").
+//
+// WHY: every TIDE dashboard section force-ranks the patients inside it by a
+// section-specific metric (e.g. "Low CGM Wear Time < 70%" ranks by CGM wear
+// time; "Very Low" ranks by % time below 3.0). To test that ordering we need
+// several DISTINCT patients in the same section whose metric differs. When a
+// section is given a count > 1, createSortOrderDashboardOffset spreads that
+// many patients evenly across the section's sort metric (count == 1 just makes
+// the single most-severe patient).
+//
+// HOW: each patient is whole-UTC-day per-day CGM data (same mechanism as
+// createPerDayDashboardOffset) over two adjacent 14-day periods, so placement
+// and ordering are deterministic. View at the dashboard's 14-day period.
+//
+// cbgValues buckets shared by every sort-order patient:
+//   idx 0: 2.9  -> < 3.0 mmol/L      (Very Low)
+//   idx 1: 3.1  -> 3.0-3.9 mmol/L    (Low band: below 3.9 but not very low)
+//   idx 2: 4.0  -> in range (low)
+//   idx 3: 7.0  -> in range (high)
+//   idx 4: 10.2 -> 10.0-13.9 mmol/L  (High)
+//   idx 5: 14.0 -> >= 13.9 mmol/L     (Very High)
+// (The "Highest > 19.4" section is intentionally not covered here.)
+// ===========================================================================
+const SORT_ORDER_CBG_VALUES = [2.9, 3.1, 4.0, 7.0, 10.2, 14.0];
+const SORT_ORDER_READINGS_PER_DAY = 288; // one reading / 5 min = 100% CGM wear time
+const SORT_ORDER_DAYS = 14; // days per period
+// Seed patients in a small parallel pool (faster) but keep each patient block-until-confirmed,
+// so completeness — not raw speed — stays guaranteed. Tune the pool size to what qa2's ingestion
+// can absorb without dropping records.
+const SORT_ORDER_UPLOAD_CONCURRENCY = 5; // patients uploaded + verified in parallel
+const SORT_ORDER_POLL_INTERVAL_MS = 5000; // wait between ingestion-completeness polls
+
+interface SortOrderPatient {
+  label: string; // encodes the sort-metric value; becomes part of the patient name
+  cbgValues: number[];
+  daysPeriod1: number[][]; // one sub-array per day, indexed by cbgValues
+  daysPeriod2: number[][]; // identical to period1 except for the "drop" section
+}
+
+// rank 0 = most severe = expected FIRST in the section's force-ranked list.
+type SortOrderGenerator = (rank: number, count: number) => SortOrderPatient;
+
+// One day's bucket counts: place the given bucket counts, send the remainder to
+// in-range bucket 2 (4.0 mmol/L) so the day totals `total` readings.
+function sortOrderDay(counts: Record<number, number>, total = SORT_ORDER_READINGS_PER_DAY): number[] {
+  const day = [0, 0, 0, 0, 0, 0];
+  let used = 0;
+  for (const idx of Object.keys(counts)) {
+    const i = Number(idx);
+    day[i] = counts[i];
+    used += counts[i];
+  }
+  day[2] += Math.max(0, total - used);
+  return day;
+}
+function sortOrderRepeat(day: number[]): number[][] {
+  return Array.from({ length: SORT_ORDER_DAYS }, () => [...day]);
+}
+// Evenly spread a metric from `max` (rank 0) down to `min` (last rank), rounded to int.
+function sortOrderLerp(max: number, min: number, rank: number, count: number): number {
+  if (count <= 1) return Math.round(max);
+  return Math.round(max - (max - min) * (rank / (count - 1)));
+}
+
+// Per-section generators, keyed by the dashboard section title. `slug` is the prefix
+// used in each patient's name so a test can map a table row back to its rank.
+const sortOrderLookup: Record<string, { slug: string; gen: SortOrderGenerator }> = {
+  // Rank by % time below 3.0 mmol/L (bucket 0). Most time-very-low first. ~5.9% -> ~1.4% (all >= 1%).
+  "Very Low > 1% Time below 3.0 mmol/L": {
+    slug: "vl",
+    gen: (rank, count) => {
+      const c = sortOrderLerp(0.059 * 288, 0.014 * 288, rank, count);
+      const day = sortOrderDay({ 0: c });
+      return { label: `${((c / 288) * 100).toFixed(1)}pct`, cbgValues: SORT_ORDER_CBG_VALUES, daysPeriod1: sortOrderRepeat(day), daysPeriod2: sortOrderRepeat(day) };
+    },
+  },
+  // Rank by % time below 3.9 mmol/L (bucket 1; bucket 0 = 0 so NOT very low). ~12.8% -> ~4.5% (all >= 4%).
+  "Low > 4% Time below 3.9 mmol/L": {
+    slug: "low",
+    gen: (rank, count) => {
+      const c = sortOrderLerp(0.128 * 288, 0.045 * 288, rank, count);
+      const day = sortOrderDay({ 1: c });
+      return { label: `${((c / 288) * 100).toFixed(1)}pct`, cbgValues: SORT_ORDER_CBG_VALUES, daysPeriod1: sortOrderRepeat(day), daysPeriod2: sortOrderRepeat(day) };
+    },
+  },
+  // Rank by % time above 10.0 mmol/L (bucket 4 = 10.2, below 13.9 so NOT very high). ~60% -> ~27% (all >= 25%).
+  "High > 25% Time above 10.0 mmol/L": {
+    slug: "high",
+    gen: (rank, count) => {
+      const c = sortOrderLerp(0.6 * 288, 0.27 * 288, rank, count);
+      const day = sortOrderDay({ 4: c });
+      return { label: `${((c / 288) * 100).toFixed(0)}pct`, cbgValues: SORT_ORDER_CBG_VALUES, daysPeriod1: sortOrderRepeat(day), daysPeriod2: sortOrderRepeat(day) };
+    },
+  },
+  // Rank by % time above 13.9 mmol/L (bucket 5 = 14.0). ~17% -> ~5.5% (stays < 25% so not High).
+  "Very High > 5% Time above 13.9 mmol/L": {
+    slug: "vhigh",
+    gen: (rank, count) => {
+      const c = sortOrderLerp(0.17 * 288, 0.055 * 288, rank, count);
+      const day = sortOrderDay({ 5: c });
+      return { label: `${((c / 288) * 100).toFixed(1)}pct`, cbgValues: SORT_ORDER_CBG_VALUES, daysPeriod1: sortOrderRepeat(day), daysPeriod2: sortOrderRepeat(day) };
+    },
+  },
+  // Rank by CGM wear time. Fewer readings/day = lower wear = more severe = first. 40% -> 68% (all < 70%).
+  "Low CGM Wear Time < 70%": {
+    slug: "cgm",
+    gen: (rank, count) => {
+      const wear = sortOrderLerp(40, 68, rank, count); // percent wear; rank 0 = lowest wear
+      const total = Math.round((wear / 100) * 288);
+      const day = sortOrderDay({}, total); // all in range; fewer readings => lower wear time
+      return { label: `${wear}pct`, cbgValues: SORT_ORDER_CBG_VALUES, daysPeriod1: sortOrderRepeat(day), daysPeriod2: sortOrderRepeat(day) };
+    },
+  },
+  // Rank by magnitude of the Time-in-Range drop (period1 -> period2). Biggest drop first.
+  // period1 = 100% in range; period2 moves `drop` percent to High (bucket 4). Drops are kept
+  // 16-24%: > 15% so it is a "large drop", but < 25% High so the patient is not re-categorised
+  // into the High section instead of Drop.
+  "Large Drop in Time in Range > 15%": {
+    slug: "drop",
+    gen: (rank, count) => {
+      const dropPct = sortOrderLerp(24, 16, rank, count);
+      const d = Math.round((dropPct / 100) * 288);
+      const day1 = sortOrderDay({});
+      const day2 = sortOrderDay({ 4: d });
+      return { label: `${dropPct}pct`, cbgValues: SORT_ORDER_CBG_VALUES, daysPeriod1: sortOrderRepeat(day1), daysPeriod2: sortOrderRepeat(day2) };
+    },
+  },
+  // Meeting Targets = the TARGET catch-all category (CGM wear >= 70%, not caught by any severe
+  // category). The dashboard sorts it by timeInTargetPercent DESC, so rank 0 = HIGHEST TIR. We
+  // vary TIR by moving a small, sub-25% slice of readings to High (bucket 4), which keeps the
+  // patient in TARGET (not re-categorised as High) while giving each a distinct TIR to sort on.
+  // TIR ranges ~100% (rank 0) down to ~84% (rank 4).
+  "Meeting Targets": {
+    slug: "mt",
+    gen: (rank, count) => {
+      const highPct = sortOrderLerp(0, 16, rank, count); // rank 0 = 0% high (100% TIR)
+      const h = Math.round((highPct / 100) * 288);
+      const day = sortOrderDay({ 4: h }); // out-of-range slice to High; remainder in range
+      const tir = ((288 - h) / 288) * 100;
+      return { label: `${tir.toFixed(0)}pct`, cbgValues: SORT_ORDER_CBG_VALUES, daysPeriod1: sortOrderRepeat(day), daysPeriod2: sortOrderRepeat(day) };
+    },
+  },
+};
+
+// --- Seeding reliability helpers (per-patient ingestion verification) ----------------------------
+// qa2's dataservices ingestion drops older CBG records when many patients are seeded in rapid
+// succession, leaving a patient whose summary is "settled" (not outdated) but computed on
+// incomplete data — only the newest day(s) survive. We therefore verify, per patient, that the
+// data actually landed (the summary's firstData reaches back the full window) and re-upload if not
+// (re-upload dedupes existing points and fills the dropped days).
+async function sortOrderLogin(creds: Credentials): Promise<string | null> {
+  try {
+    const r = await fetch(`${creds.baseUrl}/auth/login`, {
+      method: "POST",
+      headers: { Authorization: `Basic ${btoa(`${creds.userName}:${creds.password}`)}` },
+    });
+    return r.ok ? r.headers.get("X-Tidepool-Session-Token") : null;
+  } catch {
+    return null;
+  }
+}
+async function sortOrderPatientFirstData(
+  creds: Credentials,
+  clinicId: string,
+  patientId: string,
+  token: string
+): Promise<Date | null> {
+  try {
+    const r = await fetch(`${creds.baseUrl}/v1/clinics/${clinicId}/patients/${patientId}`, {
+      headers: { "X-Tidepool-Session-Token": token, Accept: "application/json" },
+    });
+    if (!r.ok) return null;
+    const p: any = await r.json();
+    const fd = p?.summary?.cgmStats?.dates?.firstData;
+    return fd ? new Date(fd) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Seed distinct patients that exercise the WITHIN-section sort order (force-ranking) of the TIDE
+ * dashboard (PROD-300 / WEB-4460). `sectionCounts` maps a dashboard section title (a key of
+ * sortOrderLookup) to how many patients to create in it. When a count is > 1, this creates that
+ * many DISTINCT patients spread evenly across that section's sort metric, so a test can assert
+ * their order. Each patient is named `<slug>-rank<k>-<label>`, where rank 0 is the most-severe
+ * (expected first) and <label> records the metric value — e.g. `cgm-rank0-40pct` (40% CGM wear)
+ * ... `cgm-rank4-68pct`. All data is whole-UTC-day aligned over two adjacent 14-day periods, so
+ * view it at the dashboard's 14-day period.
+ */
+export async function createSortOrderDashboardOffset(
+  sectionCounts: Record<string, number>,
+  offsetTimeMinutes: number,
+  patientName: string,
+  clinicId: string,
+  tagId: string,
+  creds: Credentials
+) {
+  // Build the ordered (section, rank, patient) plan up front so patient creation and data upload
+  // iterate in exactly the same order (and so each row's id stays with its rank).
+  const planned: { section: string; rank: number; patient: SortOrderPatient; fullName: string; patientId?: string }[] = [];
+  for (const section in sectionCounts) {
+    const spec = sortOrderLookup[section];
+    if (!spec) {
+      console.log(`No sort-order generator for section "${section}" — skipping`);
+      continue;
+    }
+    const n = sectionCounts[section];
+    for (let rank = 0; rank < n; rank++) {
+      const patient = spec.gen(rank, n);
+      planned.push({ section, rank, patient, fullName: `${spec.slug}-rank${rank}-${patient.label}` });
+    }
+  }
+
+  console.log(`Creating ${planned.length} sort-order patients`);
+  const patientIds: string[] = [];
+  for (const p of planned) {
+    const payload = {
+      password: "tidepool",
+      birthDate: "2000-01-01",
+      fullName: p.fullName,
+      tags: [],
+      connectDexcom: false,
+    };
+    const patientId = await createPatient.createPatient<typeof payload>(creds, clinicId, payload);
+    if (patientId) {
+      p.patientId = patientId;
+      patientIds.push(patientId);
+    }
+  }
+
+  addTag.addTag(creds, clinicId, patientIds, tagId);
+  await utils.sleep(20000);
+
+  // Anchor the end of period2 at UTC midnight (as createPerDayDashboardOffset does) so every
+  // uploaded day is a whole UTC day and the dashboard's day-bucketed percentages — and therefore
+  // the force-rank order — are deterministic from one run to the next.
+  const end = new Date(Date.now() - offsetTimeMinutes * 60000);
+  end.setUTCHours(0, 0, 0, 0);
+
+  // A single login token reused for the per-patient ingestion poll below.
+  const pollToken = await sortOrderLogin(creds);
+  if (!pollToken) console.log("Could not obtain a poll token; seeding WITHOUT ingestion verification");
+
+  // Upload + confirm one patient: upload its data, then poll its summary until the full history
+  // landed; re-upload that single patient if ingestion dropped older records. Each patient is
+  // self-contained so several can run in parallel.
+  const uploadAndConfirm = async (p: (typeof planned)[number]): Promise<void> => {
+    if (!p.patientId) return;
+
+    // Only the Drop-in-TIR category needs the PREVIOUS 14-day period (for the current-vs-previous
+    // TIR delta); every other category is judged on the current 14 days alone, so uploading just
+    // the current period for those ~halves the data volume. The two periods share cbgValues and are
+    // oldest-first, so they concatenate cleanly when both are needed.
+    const needsPreviousPeriod = p.section.toLowerCase().includes("drop");
+    const uploadDays = needsPreviousPeriod
+      ? [...p.patient.daysPeriod1, ...p.patient.daysPeriod2]
+      : p.patient.daysPeriod2;
+    const totalDays = uploadDays.length;
+    const end2 = new Date(end.getTime());
+    const start1 = new Date(end2.getTime() - 1440 * totalDays * 60000);
+    // "Complete" = the summary's firstData reaches back at least (totalDays - 1) days.
+    const completeBefore = new Date(end2.getTime() - 1440 * (totalDays - 1) * 60000).getTime();
+
+    const uploadOnce = () =>
+      uploadToCustodial.uploadToCustodialPerDay(
+        start1, end2, clinicId, p.patient.cbgValues, 100, uploadDays, p.patientId!, creds
+      );
+
+    console.log(`uploading ${p.fullName} | section "${p.section}" | ${p.patientId}`);
+    await uploadOnce();
+
+    if (!pollToken) return;
+    const maxAttempts = 5;
+    let complete = false;
+    for (let attempt = 1; attempt <= maxAttempts && !complete; attempt++) {
+      for (let poll = 0; poll < 6; poll++) {
+        await utils.sleep(SORT_ORDER_POLL_INTERVAL_MS);
+        const fd = await sortOrderPatientFirstData(creds, clinicId, p.patientId, pollToken);
+        if (fd && fd.getTime() <= completeBefore) {
+          complete = true;
+          break;
+        }
+      }
+      if (!complete && attempt < maxAttempts) {
+        console.log(`  re-uploading ${p.fullName} (attempt ${attempt + 1}/${maxAttempts})`);
+        await uploadOnce();
+      }
+    }
+    console.log(complete ? `  ✓ ${p.fullName} data complete` : `  ⚠ ${p.fullName} STILL incomplete`);
+  };
+
+  // Parallel pool: a fixed number of workers each pull the next patient and upload+confirm it.
+  let nextIndex = 0;
+  const workers = Array.from({ length: Math.min(SORT_ORDER_UPLOAD_CONCURRENCY, planned.length) }, async () => {
+    while (true) {
+      const i = nextIndex++;
+      if (i >= planned.length) break;
+      await uploadAndConfirm(planned[i]);
+    }
+  });
+  await Promise.all(workers);
 }
 
 export async function createCGMUseDashboardOffset(
