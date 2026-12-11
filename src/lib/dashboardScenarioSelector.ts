@@ -1621,17 +1621,25 @@ function categorySeedPatient(categoryKey: string, rank: number, count: number, p
 export interface WearPatient {
   name: string; // suffix; the patient is named `<namePrefix>-<name>`
   wearPct: number; // target raw CGM wear percent over the period
+  // Optional percent of each day's readings at 3.1 mmol/L (below 3.9 but not below 3.0), so the
+  // patient's data meets Low; the rest stay in range. E.g. WEB-1638: < 70% wear at 24 hours must keep
+  // such a patient out of Low because the 1-day summary withholds its time-in-range percents.
+  lowPct?: number;
 }
 
 // `periodDays` whole days holding round(wearPct% of the period's slots) in-range readings, spread as
 // evenly as possible across the days (each day starts at 00:00, so the readiness gate still applies).
 // One day is 288 slots, so a 1-day period can only hit wear in steps of ~0.35% — pick wearPct so the
 // rounded count lands where intended (69.8% -> 201/288 = 69.79%; 69.6% would give 200 = 69.44%).
-function wearPatientDays(wearPct: number, periodDays: number): number[][] {
+function wearPatientDays(wearPct: number, periodDays: number, lowPct = 0): number[][] {
   const total = Math.round((wearPct / 100) * SORT_ORDER_READINGS_PER_DAY * periodDays);
   const base = Math.floor(total / periodDays);
   let rem = total - base * periodDays;
-  return Array.from({ length: periodDays }, () => sortOrderDay({}, base + (rem-- > 0 ? 1 : 0)));
+  return Array.from({ length: periodDays }, () => {
+    const dayTotal = base + (rem-- > 0 ? 1 : 0);
+    const low = Math.round((lowPct / 100) * dayTotal);
+    return sortOrderDay(low > 0 ? { 1: low } : {}, dayTotal);
+  });
 }
 
 /**
@@ -1666,9 +1674,11 @@ export async function createCategoryDashboardOffset(
     }
   }
   for (const w of wearPatients) {
-    const days = wearPatientDays(w.wearPct, periodDays);
+    const days = wearPatientDays(w.wearPct, periodDays, w.lowPct ?? 0);
     const actual = (days.reduce((a, d) => a + d.reduce((x, y) => x + y, 0), 0) / (SORT_ORDER_READINGS_PER_DAY * periodDays)) * 100;
-    console.log(`  wear patient ${namePrefix}-${w.name}: target ${w.wearPct}% -> raw ${actual.toFixed(2)}%`);
+    const lowReadings = days.reduce((a, d) => a + d[1], 0);
+    const lowNote = w.lowPct ? `, low ${((lowReadings / days.reduce((a, d) => a + d.reduce((x, y) => x + y, 0), 0)) * 100).toFixed(2)}% of readings` : "";
+    console.log(`  wear patient ${namePrefix}-${w.name}: target ${w.wearPct}% -> raw ${actual.toFixed(2)}%${lowNote}`);
     seedPatients.push({
       fullName: `${namePrefix}-${w.name}`,
       cbgValues: SORT_ORDER_CBG_VALUES,
