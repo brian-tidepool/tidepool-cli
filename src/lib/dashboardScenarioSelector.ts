@@ -1141,6 +1141,88 @@ async function sortOrderPatientSummary(
   }
 }
 
+// A patient ready to seed: its per-day data plus whether its PREVIOUS period must be uploaded too
+// (only Drop-in-TIR needs the prior 14 days, for the current-vs-previous TIR delta).
+interface SeedPatient {
+  patientId?: string;
+  fullName: string;
+  cbgValues: number[];
+  daysPeriod1: number[][]; // one sub-array per day, indexed by cbgValues
+  daysPeriod2: number[][];
+  needsBothPeriods: boolean;
+}
+
+// Upload + confirm ONE patient: upload its data, then poll its summary until the full history
+// landed; re-upload that single patient if ingestion dropped older records. Each patient is
+// self-contained so several can run in parallel (see seedRunPool).
+async function seedUploadAndConfirm(
+  p: SeedPatient,
+  end: Date,
+  clinicId: string,
+  creds: Credentials,
+  pollToken: string | null
+): Promise<void> {
+  if (!p.patientId) return;
+
+  const uploadDays = p.needsBothPeriods ? [...p.daysPeriod1, ...p.daysPeriod2] : p.daysPeriod2;
+  const totalDays = uploadDays.length;
+  const end2 = new Date(end.getTime());
+  const start1 = new Date(end2.getTime() - 1440 * totalDays * 60000);
+  // "Complete" = the summary's firstData reaches back at least (totalDays - 1) days.
+  const completeBefore = new Date(end2.getTime() - 1440 * (totalDays - 1) * 60000).getTime();
+
+  const uploadOnce = () =>
+    uploadToCustodial.uploadToCustodialPerDay(
+      start1, end2, clinicId, p.cbgValues, 100, uploadDays, p.patientId!, creds
+    );
+
+  console.log(`uploading ${p.fullName} | ${p.patientId}`);
+  await uploadOnce();
+  if (!pollToken) return;
+
+  // Poll the summary. Three outcomes each tick:
+  //   - firstData reaches back the full window  -> complete, done.
+  //   - summary still OUTDATED (recalculating)  -> wait (do NOT re-upload prematurely).
+  //   - summary SETTLED but data still short     -> records were dropped, re-upload (bounded).
+  const maxReuploads = 4;
+  const maxPolls = 72; // safety cap (~6 min at the poll interval)
+  let reuploads = 0;
+  let complete = false;
+  for (let poll = 0; poll < maxPolls && !complete; poll++) {
+    await utils.sleep(SORT_ORDER_POLL_INTERVAL_MS);
+    const s = await sortOrderPatientSummary(creds, clinicId, p.patientId, pollToken);
+    if (!s) continue; // no summary yet -> keep waiting
+    if (s.firstData && s.firstData.getTime() <= completeBefore) {
+      complete = true;
+      break;
+    }
+    if (s.outdated) continue; // still (re)calculating -> wait, don't re-upload
+    if (reuploads >= maxReuploads) break;
+    reuploads++;
+    console.log(`  re-uploading ${p.fullName} (${reuploads}/${maxReuploads}) — summary settled but incomplete`);
+    await uploadOnce();
+  }
+  console.log(complete ? `  ✓ ${p.fullName} data complete` : `  ⚠ ${p.fullName} STILL incomplete`);
+}
+
+// Run `worker` over `items` with a fixed-size parallel pool: each of `concurrency` workers pulls the
+// next item until the list is drained. Used so several patients upload+confirm at once.
+async function seedRunPool<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  let nextIndex = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (true) {
+      const i = nextIndex++;
+      if (i >= items.length) break;
+      await worker(items[i]);
+    }
+  });
+  await Promise.all(workers);
+}
+
 /**
  * Seed distinct patients that exercise the WITHIN-section sort order (force-ranking) of the TIDE
  * dashboard (PROD-300 / WEB-4460). `sectionCounts` maps a dashboard section title (a key of
@@ -1205,74 +1287,201 @@ export async function createSortOrderDashboardOffset(
   const pollToken = await sortOrderLogin(creds);
   if (!pollToken) console.log("Could not obtain a poll token; seeding WITHOUT ingestion verification");
 
-  // Upload + confirm one patient: upload its data, then poll its summary until the full history
-  // landed; re-upload that single patient if ingestion dropped older records. Each patient is
-  // self-contained so several can run in parallel.
-  const uploadAndConfirm = async (p: (typeof planned)[number]): Promise<void> => {
-    if (!p.patientId) return;
+  // Only the Drop-in-TIR category needs the PREVIOUS 14-day period (for the current-vs-previous TIR
+  // delta); every other category is judged on the current 14 days alone, so uploading just the
+  // current period for those ~halves the data volume.
+  const seedPatients: SeedPatient[] = planned.map((p) => ({
+    patientId: p.patientId,
+    fullName: p.fullName,
+    cbgValues: p.patient.cbgValues,
+    daysPeriod1: p.patient.daysPeriod1,
+    daysPeriod2: p.patient.daysPeriod2,
+    needsBothPeriods: p.section.toLowerCase().includes("drop"),
+  }));
 
-    // Only the Drop-in-TIR category needs the PREVIOUS 14-day period (for the current-vs-previous
-    // TIR delta); every other category is judged on the current 14 days alone, so uploading just
-    // the current period for those ~halves the data volume. The two periods share cbgValues and are
-    // oldest-first, so they concatenate cleanly when both are needed.
-    const needsPreviousPeriod = p.section.toLowerCase().includes("drop");
-    const uploadDays = needsPreviousPeriod
-      ? [...p.patient.daysPeriod1, ...p.patient.daysPeriod2]
-      : p.patient.daysPeriod2;
-    const totalDays = uploadDays.length;
-    const end2 = new Date(end.getTime());
-    const start1 = new Date(end2.getTime() - 1440 * totalDays * 60000);
-    // "Complete" = the summary's firstData reaches back at least (totalDays - 1) days.
-    const completeBefore = new Date(end2.getTime() - 1440 * (totalDays - 1) * 60000).getTime();
+  await seedRunPool(seedPatients, SORT_ORDER_UPLOAD_CONCURRENCY, (p) =>
+    seedUploadAndConfirm(p, end, clinicId, creds, pollToken)
+  );
+}
 
-    const uploadOnce = () =>
-      uploadToCustodial.uploadToCustodialPerDay(
-        start1, end2, clinicId, p.patient.cbgValues, 100, uploadDays, p.patientId!, creds
-      );
-
-    console.log(`uploading ${p.fullName} | section "${p.section}" | ${p.patientId}`);
-    await uploadOnce();
-    if (!pollToken) return;
-
-    // Poll the summary. Three outcomes each tick:
-    //   - firstData reaches back the full window  -> complete, done.
-    //   - summary still OUTDATED (recalculating)  -> wait (do NOT re-upload prematurely).
-    //   - summary SETTLED but data still short     -> records were dropped, re-upload (bounded).
-    // Re-uploading only when the summary has finished calculating avoids the premature re-uploads
-    // that were adding ingestion load (and runtime).
-    const maxReuploads = 4;
-    const maxPolls = 72; // safety cap (~6 min at the poll interval)
-    let reuploads = 0;
-    let complete = false;
-    for (let poll = 0; poll < maxPolls && !complete; poll++) {
-      await utils.sleep(SORT_ORDER_POLL_INTERVAL_MS);
-      const s = await sortOrderPatientSummary(creds, clinicId, p.patientId, pollToken);
-      if (!s) continue; // no summary yet -> keep waiting
-      if (s.firstData && s.firstData.getTime() <= completeBefore) {
-        complete = true;
-        break;
-      }
-      if (s.outdated) continue; // still (re)calculating -> wait, don't re-upload
-      // Settled but incomplete -> ingestion dropped records; re-upload (which marks it outdated
-      // again, so subsequent ticks wait for the recalculation).
-      if (reuploads >= maxReuploads) break;
-      reuploads++;
-      console.log(`  re-uploading ${p.fullName} (${reuploads}/${maxReuploads}) — summary settled but incomplete`);
-      await uploadOnce();
-    }
-    console.log(complete ? `  ✓ ${p.fullName} data complete` : `  ⚠ ${p.fullName} STILL incomplete`);
+/**
+ * Seed patients that exercise the TIDE dashboard's ROUNDING + BOUNDARY behaviour (BACK-4387).
+ *
+ * BACK-4387 rule under test: each patient's raw percentage is BANKER'S-ROUNDED to a whole percent
+ * BEFORE it is compared against the category threshold, and thresholds are INCLUSIVE (>=). So a
+ * patient is classified on the whole-percent value the dashboard displays, not on the raw value.
+ *
+ * To test the rounding direction cleanly we STRADDLE each boundary (raw values land near x.4 and
+ * x.6, never exactly on the x.5 banker's midpoint, which the ~0.025%/reading granularity cannot hit
+ * reliably anyway). Each boundary gets: one case that rounds DOWN below the threshold (expected NOT
+ * flagged -> Meeting Targets), and one/two that round UP to or sit above it (expected flagged).
+ *
+ * Every patient is whole-UTC-day per-day CGM data over the 14-day period (same mechanism as the
+ * sort-order seeder); view at the dashboard's 14-day period. Readings total 288 * 14 = 4032 at 100%
+ * CGM wear. The patient name encodes the case so the test can assert both the displayed rounded
+ * value and the expected category:  <metric>-raw<R>-disp<D>-<EXP>
+ *   R   = approximate raw percent (p = decimal point, e.g. 0p6 = 0.6%)
+ *   D   = expected whole-percent the dashboard should DISPLAY after rounding
+ *   EXP = expected category: VL=Very Low, LOW=Low, HIGH=High, VH=Very High,
+ *         CGM=Low CGM Wear, DROP=Drop in TIR, MT=Meeting Targets (not flagged)
+ *
+ * Seed patient matrix (raw -> displayed -> category), 20 patients:
+ *
+ *   Very Low   (% time < 54 mg/dL, flag when rounded >= 1%)
+ *     raw 0.4% -> disp 0 -> MT    (rounds DOWN below 1 -> not flagged)
+ *     raw 0.6% -> disp 1 -> VL    (rounds UP to 1 -> flagged at boundary)
+ *     raw 1.4% -> disp 1 -> VL    (rounds DOWN to 1 -> still flagged)
+ *     raw 1.6% -> disp 2 -> VL    (rounds UP to 2)
+ *   Low        (% time < 70 mg/dL, flag when rounded >= 4%; kept out of Very Low: 0% < 54)
+ *     raw 3.4% -> disp 3 -> MT    (rounds DOWN below 4 -> not flagged)
+ *     raw 3.6% -> disp 4 -> LOW   (rounds UP to 4 -> flagged at boundary)
+ *     raw 4.4% -> disp 4 -> LOW   (rounds DOWN to 4 -> still flagged)
+ *     raw 4.6% -> disp 5 -> LOW   (rounds UP to 5)
+ *   High       (% time > 180 mg/dL, flag when rounded >= 25%)
+ *     raw 24.4% -> disp 24 -> MT   (rounds DOWN below 25 -> not flagged)
+ *     raw 24.6% -> disp 25 -> HIGH (rounds UP to 25 -> flagged at boundary)
+ *     raw 25.4% -> disp 25 -> HIGH (rounds DOWN to 25 -> still flagged)
+ *   Very High  (% time > 250 mg/dL, flag when rounded >= 5%)
+ *     raw 4.4% -> disp 4 -> MT   (rounds DOWN below 5 -> not flagged)
+ *     raw 4.6% -> disp 5 -> VH   (rounds UP to 5 -> flagged at boundary)
+ *     raw 5.4% -> disp 5 -> VH   (rounds DOWN to 5 -> still flagged)
+ *   Low CGM Wear (% CGM wear, flag when rounded < 70%)
+ *     raw 69.4% -> disp 69 -> CGM (rounds to 69 -> < 70 -> flagged)
+ *     raw 69.6% -> disp 70 -> MT  (rounds UP to 70 -> NOT flagged: rounding lifts it to the target)
+ *     raw 70.4% -> disp 70 -> MT  (rounds DOWN to 70 -> not flagged)
+ *   Drop in TIR (current-vs-previous TIR delta, flag when rounded >= 15%)
+ *     raw 14.4% -> disp 14 -> MT   (rounds DOWN below 15 -> not flagged)
+ *     raw 14.6% -> disp 15 -> DROP (rounds UP to 15 -> flagged at boundary)
+ *     raw 15.4% -> disp 15 -> DROP (rounds DOWN to 15 -> still flagged)
+ */
+export async function createRoundingBoundaryDashboardOffset(
+  offsetTimeMinutes: number,
+  patientName: string,
+  clinicId: string,
+  tagId: string,
+  creds: Credentials
+) {
+  const TOTAL = SORT_ORDER_READINGS_PER_DAY * SORT_ORDER_DAYS; // 4032 readings over the period
+  // Convert a target percent of the period into a whole reading count.
+  const pctToCount = (pct: number) => Math.round((pct / 100) * TOTAL);
+  // Spread `total` readings across the 14 days as evenly as possible (totals, not placement, drive
+  // the whole-period percentages, so an even spread is sufficient and keeps each day well-formed).
+  const spread = (total: number): number[] => {
+    const base = Math.floor(total / SORT_ORDER_DAYS);
+    let rem = total - base * SORT_ORDER_DAYS;
+    return Array.from({ length: SORT_ORDER_DAYS }, () => base + (rem-- > 0 ? 1 : 0));
   };
+  // 14 full-wear days (288 readings each) with `count` readings in `bucket`, remainder in range.
+  const fullWearDays = (bucket: number, count: number): number[][] =>
+    spread(count).map((c) => sortOrderDay({ [bucket]: c }, SORT_ORDER_READINGS_PER_DAY));
+  // 14 days all in range but with fewer total readings -> reduced CGM wear.
+  const reducedWearDays = (totalReadings: number): number[][] =>
+    spread(totalReadings).map((c) => sortOrderDay({}, c));
+  // 14 full-wear, 100%-in-range days (the "previous" period baseline for a TIR drop).
+  const fullInRangeDays = (): number[][] =>
+    Array.from({ length: SORT_ORDER_DAYS }, () => sortOrderDay({}, SORT_ORDER_READINGS_PER_DAY));
 
-  // Parallel pool: a fixed number of workers each pull the next patient and upload+confirm it.
-  let nextIndex = 0;
-  const workers = Array.from({ length: Math.min(SORT_ORDER_UPLOAD_CONCURRENCY, planned.length) }, async () => {
-    while (true) {
-      const i = nextIndex++;
-      if (i >= planned.length) break;
-      await uploadAndConfirm(planned[i]);
+  type Kind = "below54" | "below70" | "above180" | "above250" | "wear" | "drop";
+  const cases: { name: string; kind: Kind; raw: number }[] = [
+    // Very Low boundary (bucket 0 = 2.9 mmol/L = 52 mg/dL, < 54)
+    { name: "vl-raw0p4-disp0-MT", kind: "below54", raw: 0.4 },
+    { name: "vl-raw0p6-disp1-VL", kind: "below54", raw: 0.6 },
+    { name: "vl-raw1p4-disp1-VL", kind: "below54", raw: 1.4 },
+    { name: "vl-raw1p6-disp2-VL", kind: "below54", raw: 1.6 },
+    // Low boundary (bucket 1 = 3.1 mmol/L = 56 mg/dL, < 70 but not < 54)
+    { name: "low-raw3p4-disp3-MT", kind: "below70", raw: 3.4 },
+    { name: "low-raw3p6-disp4-LOW", kind: "below70", raw: 3.6 },
+    { name: "low-raw4p4-disp4-LOW", kind: "below70", raw: 4.4 },
+    { name: "low-raw4p6-disp5-LOW", kind: "below70", raw: 4.6 },
+    // High boundary (bucket 4 = 10.2 mmol/L = 184 mg/dL, > 180)
+    { name: "high-raw24p4-disp24-MT", kind: "above180", raw: 24.4 },
+    { name: "high-raw24p6-disp25-HIGH", kind: "above180", raw: 24.6 },
+    { name: "high-raw25p4-disp25-HIGH", kind: "above180", raw: 25.4 },
+    // Very High boundary (bucket 5 = 14.0 mmol/L = 252 mg/dL, > 250)
+    { name: "vhigh-raw4p4-disp4-MT", kind: "above250", raw: 4.4 },
+    { name: "vhigh-raw4p6-disp5-VH", kind: "above250", raw: 4.6 },
+    { name: "vhigh-raw5p4-disp5-VH", kind: "above250", raw: 5.4 },
+    // Low CGM Wear boundary (reduced readings/day)
+    { name: "cgm-raw69p4-disp69-CGM", kind: "wear", raw: 69.4 },
+    { name: "cgm-raw69p6-disp70-MT", kind: "wear", raw: 69.6 },
+    { name: "cgm-raw70p4-disp70-MT", kind: "wear", raw: 70.4 },
+    // Drop-in-TIR boundary (previous period 100% TIR; current period drops `raw`% to High)
+    { name: "drop-raw14p4-disp14-MT", kind: "drop", raw: 14.4 },
+    { name: "drop-raw14p6-disp15-DROP", kind: "drop", raw: 14.6 },
+    { name: "drop-raw15p4-disp15-DROP", kind: "drop", raw: 15.4 },
+  ];
+
+  const seedPatients: SeedPatient[] = cases.map((rc) => {
+    let daysPeriod1: number[][];
+    let daysPeriod2: number[][];
+    let needsBothPeriods = false;
+    switch (rc.kind) {
+      case "below54":
+        daysPeriod2 = fullWearDays(0, pctToCount(rc.raw));
+        daysPeriod1 = daysPeriod2;
+        break;
+      case "below70":
+        daysPeriod2 = fullWearDays(1, pctToCount(rc.raw));
+        daysPeriod1 = daysPeriod2;
+        break;
+      case "above180":
+        daysPeriod2 = fullWearDays(4, pctToCount(rc.raw));
+        daysPeriod1 = daysPeriod2;
+        break;
+      case "above250":
+        daysPeriod2 = fullWearDays(5, pctToCount(rc.raw));
+        daysPeriod1 = daysPeriod2;
+        break;
+      case "wear":
+        daysPeriod2 = reducedWearDays(pctToCount(rc.raw));
+        daysPeriod1 = daysPeriod2;
+        break;
+      case "drop":
+        daysPeriod1 = fullInRangeDays();
+        daysPeriod2 = fullWearDays(4, pctToCount(rc.raw));
+        needsBothPeriods = true;
+        break;
     }
+    return {
+      fullName: rc.name,
+      cbgValues: SORT_ORDER_CBG_VALUES,
+      daysPeriod1,
+      daysPeriod2,
+      needsBothPeriods,
+    };
   });
-  await Promise.all(workers);
+
+  console.log(`Creating ${seedPatients.length} rounding-boundary patients`);
+  const patientIds: string[] = [];
+  for (const p of seedPatients) {
+    const payload = {
+      password: "tidepool",
+      birthDate: "2000-01-01",
+      fullName: p.fullName,
+      tags: [],
+      connectDexcom: false,
+    };
+    const patientId = await createPatient.createPatient<typeof payload>(creds, clinicId, payload);
+    if (patientId) {
+      p.patientId = patientId;
+      patientIds.push(patientId);
+    }
+  }
+
+  addTag.addTag(creds, clinicId, patientIds, tagId);
+  await utils.sleep(20000);
+
+  // Anchor the end of the period at UTC midnight so every uploaded day is a whole UTC day and the
+  // percentages — and therefore the rounding — are deterministic from one run to the next.
+  const end = new Date(Date.now() - offsetTimeMinutes * 60000);
+  end.setUTCHours(0, 0, 0, 0);
+
+  const pollToken = await sortOrderLogin(creds);
+  if (!pollToken) console.log("Could not obtain a poll token; seeding WITHOUT ingestion verification");
+
+  await seedRunPool(seedPatients, SORT_ORDER_UPLOAD_CONCURRENCY, (p) =>
+    seedUploadAndConfirm(p, end, clinicId, creds, pollToken)
+  );
 }
 
 export async function createCGMUseDashboardOffset(
