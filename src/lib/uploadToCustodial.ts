@@ -223,6 +223,37 @@ export async function uploadToDSA(
   }
 }
 
+/**
+ * Per-day variant of {@link uploadToDSA}: upload whole-day CBG data (one counts sub-array per day,
+ * indexed by cbgValues) to the DSA (personal) account the credentials log into. Same payload
+ * mechanism as {@link uploadToCustodialPerDay}, so placement on the TIDE dashboard is deterministic.
+ */
+export async function uploadToDSAPerDay(
+  start: Date,
+  end: Date,
+  cbgValues: number[],
+  cbgCountsPerDay: number[][],
+  credentials: Credentials
+) {
+  const increment = 5; // 5 minute intervals
+  const cbgPayloadValues = await cbgPayload.cbgPayloadPerDay(start, end, increment, cbgValues, cbgCountsPerDay);
+  const { default: dataSet } = await import("../data/dataset.json", {
+    with: { type: "json" },
+  });
+
+  const result = await authenticateAndUploadDataDSA(
+    credentials,
+    cbgPayloadValues as UploadPostDataPayload,
+    dataSet as UploadDataSet
+  );
+
+  if (result) {
+    console.log("Successfully created post with ID:", result);
+  } else {
+    console.log("Failed to create post");
+  }
+}
+
 export async function uploadMedtronicToCustodial(clinicIdParam: string, userIdParam: string, credentials: Credentials) {
   const cbgPayloadValues = (await jsonTimeShifter.shiftJsonFile(
     "./dist/data/medtronic.json",

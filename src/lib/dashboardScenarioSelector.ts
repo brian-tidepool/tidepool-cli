@@ -875,29 +875,45 @@ export async function createPerDayDashboardOffset(
   tagId: string,
   creds: Credentials
 ) {
-  let patientIds = [];
-  console.log("Creating patients");
+  // Build the (key, fullName) plan up front so each created patient id stays attached to its own
+  // scenario even if a create call fails (no index drift between creation and upload).
+  const seedPatients: SeedPatient[] = [];
   let counter = 0;
   for (const key in tirCounts) {
     for (let i = 0; i < tirCounts[key]; i++) {
-      let payload = {
-        password: "tidepool",
-        birthDate: "2000-01-01",
+      const period1 = tirLookup[key].period1 as TirData4;
+      const period2 = tirLookup[key].period2 as TirData4;
+      seedPatients.push({
         fullName: `${key}  ${counter}`,
-        tags: [],
-        connectDexcom: false,
-      };
-      let patientId = await createPatient.createPatient<typeof payload>(creds, clinicId, payload);
+        cbgValues: period2.cbgValues,
+        daysPeriod1: period1.cbgCounts,
+        daysPeriod2: period2.cbgCounts,
+        // These scenarios define both periods (period1 immediately before period2), so upload both.
+        needsBothPeriods: true,
+      });
       counter++;
-      if (patientId) {
-        patientIds.push(patientId);
-      }
     }
   }
 
-  let tagResult = addTag.addTag(creds, clinicId, patientIds, tagId);
+  console.log(`Creating ${seedPatients.length} per-day patients`);
+  const patientIds: string[] = [];
+  for (const p of seedPatients) {
+    const payload = {
+      password: "tidepool",
+      birthDate: "2000-01-01",
+      fullName: p.fullName,
+      tags: [],
+      connectDexcom: false,
+    };
+    const patientId = await createPatient.createPatient<typeof payload>(creds, clinicId, payload);
+    if (patientId) {
+      p.patientId = patientId;
+      patientIds.push(patientId);
+    }
+  }
+
+  addTag.addTag(creds, clinicId, patientIds, tagId);
   await utils.sleep(20000);
-  let patientCounter = 0;
 
   // Anchor the end of period2 at UTC midnight (as createSMBGDashboardOffset does) so every
   // uploaded day is a whole UTC day. Without this the end is an arbitrary wall-clock time,
@@ -908,47 +924,14 @@ export async function createPerDayDashboardOffset(
   const end = new Date(Date.now() - offsetTimeMinutes * 60000);
   end.setUTCHours(0, 0, 0, 0);
 
-  for (const key in tirCounts) {
-    for (let i = 0; i < tirCounts[key]; i++) {
-      const period1 = tirLookup[key].period1 as TirData4;
-      const period2 = tirLookup[key].period2 as TirData4;
+  // Parallel pool + per-patient ingestion confirmation (re-upload if qa2 dropped older records),
+  // shared with the sort-order / rounding seeders.
+  const pollToken = await sortOrderLogin(creds);
+  if (!pollToken) console.log("Could not obtain a poll token; seeding WITHOUT ingestion verification");
 
-      // Each period spans as many days as its cbgCounts has subarrays; period1 ends
-      // where period2 begins so the two windows are adjacent.
-      const period1Days = period1.cbgCounts.length;
-      const period2Days = period2.cbgCounts.length;
-      const end2 = new Date(end.getTime());
-      const start2 = new Date(end2.getTime() - 1440 * period2Days * 60000);
-      const end1 = new Date(start2.getTime());
-      const start1 = new Date(end1.getTime() - 1440 * period1Days * 60000);
-
-      console.log("patientId", patientIds[patientCounter]);
-      console.log("tir category", key);
-      console.log("end of upload", end2);
-
-      await uploadToCustodial.uploadToCustodialPerDay(
-        start1,
-        end1,
-        clinicId,
-        period1.cbgValues,
-        period1.cgmUse,
-        period1.cbgCounts,
-        patientIds[patientCounter],
-        creds
-      );
-      await uploadToCustodial.uploadToCustodialPerDay(
-        start2,
-        end2,
-        clinicId,
-        period2.cbgValues,
-        period2.cgmUse,
-        period2.cbgCounts,
-        patientIds[patientCounter],
-        creds
-      );
-      patientCounter++;
-    }
-  }
+  await seedRunPool(seedPatients, SORT_ORDER_UPLOAD_CONCURRENCY, (p) =>
+    seedUploadAndConfirm(p, end, clinicId, creds, pollToken)
+  );
 }
 
 // ===========================================================================
@@ -1073,8 +1056,12 @@ const sortOrderLookup: Record<string, { slug: string; gen: SortOrderGenerator }>
   "Large Drop in Time in Range > 15%": {
     slug: "drop",
     gen: (rank, count) => {
-      const dropPct = sortOrderLerp(24, 16, rank, count);
-      const d = Math.round((dropPct / 100) * 288);
+      // Spread in whole readings (not whole percents) so every rank gets a distinct drop even
+      // for large counts: 24%..16% is only 9 distinct whole percents, which would tie at 13+
+      // patients (e.g. the 14-per-category pagination scenario). For count <= 5 this yields the
+      // same readings as rounding whole percents did.
+      const d = sortOrderLerp(0.24 * 288, 0.16 * 288, rank, count);
+      const dropPct = ((d / 288) * 100).toFixed(1);
       const day1 = sortOrderDay({});
       const day2 = sortOrderDay({ 4: d });
       return { label: `${dropPct}pct`, cbgValues: SORT_ORDER_CBG_VALUES, daysPeriod1: sortOrderRepeat(day1), daysPeriod2: sortOrderRepeat(day2) };
@@ -1168,8 +1155,11 @@ async function seedUploadAndConfirm(
   const totalDays = uploadDays.length;
   const end2 = new Date(end.getTime());
   const start1 = new Date(end2.getTime() - 1440 * totalDays * 60000);
-  // "Complete" = the summary's firstData reaches back at least (totalDays - 1) days.
-  const completeBefore = new Date(end2.getTime() - 1440 * (totalDays - 1) * 60000).getTime();
+  // "Complete" = the summary's firstData reaches the very first upload slot. cbgPayloadPerDay fills
+  // each day from 00:00, so complete data always starts at start1; qa2 drops the OLDEST records, so a
+  // later firstData means records were lost. (The earlier "(totalDays - 1) days back" rule let a
+  // 1-day upload pass with only its last few readings.) Allow one 5-minute slot of slack.
+  const completeBefore = start1.getTime() + 5 * 60000;
 
   const uploadOnce = () =>
     uploadToCustodial.uploadToCustodialPerDay(
@@ -1221,6 +1211,110 @@ async function seedRunPool<T>(
     }
   });
   await Promise.all(workers);
+}
+
+const SEED_POOL_CONCURRENCY = 5;
+// Largest SMBG readings/day that is still fully confirmed (with retries) by the low/high seeder.
+const SMBG_PARTIAL_OK_PER_DAY = 100;
+
+// BGM (SMBG) summary for one period: total records and whether a recalculation is pending.
+async function bgmPeriodTotal(
+  creds: Credentials,
+  clinicId: string,
+  patientId: string,
+  token: string,
+  periodKey: string
+): Promise<{ total: number | null; outdated: boolean } | null> {
+  try {
+    const r = await fetch(`${creds.baseUrl}/v1/clinics/${clinicId}/patients/${patientId}`, {
+      headers: { "X-Tidepool-Session-Token": token, Accept: "application/json" },
+    });
+    if (!r.ok) return null;
+    const p: any = await r.json();
+    const bgm = p?.summary?.bgmStats;
+    if (!bgm?.dates) return null; // no summary computed yet -> treat as still calculating
+    const outdated =
+      bgm.dates.hasOutdatedSince === true ||
+      (Array.isArray(bgm.dates.outdatedReason) && bgm.dates.outdatedReason.length > 0);
+    const total = bgm.periods?.[periodKey]?.totalRecords;
+    return { total: typeof total === "number" ? total : null, outdated };
+  } catch {
+    return null;
+  }
+}
+
+// Delete every dataset of one (custodial, test-seeded) patient. Used before an SMBG re-upload:
+// uploads open a new dataset each time and SMBG records carry no origin id, so nothing dedupes a
+// re-upload against the earlier, partially ingested one (and SMBG values are randomly generated per
+// call), which double-counted records (seen: 10232 of 6000). Deleting first makes a retry clean.
+async function deletePatientDatasets(creds: Credentials, patientId: string, token: string): Promise<number> {
+  const headers = { "X-Tidepool-Session-Token": token, Accept: "application/json" };
+  const r = await fetch(`${creds.baseUrl}/v1/users/${patientId}/data_sets`, { headers });
+  if (!r.ok) throw new Error(`Listing datasets for ${patientId} failed: HTTP ${r.status}`);
+  const sets: { id: string }[] = await r.json();
+  for (const d of sets) {
+    const del = await fetch(`${creds.baseUrl}/v1/datasets/${d.id}`, { method: "DELETE", headers });
+    if (!del.ok) throw new Error(`Deleting dataset ${d.id} of ${patientId} failed: HTTP ${del.status}`);
+  }
+  return sets.length;
+}
+
+// Upload + confirm ONE SMBG patient. Unlike CGM, qa2 has been seen dropping SMBG records from the
+// MIDDLE of an upload (100/day x 14 days landed as 823 of 1400 with firstData intact), so a
+// firstData check is not enough: confirm the summary's record count for the dashboard's period is
+// EXACTLY `expectedTotal`. Never act while the summary is still recalculating; once it has settled
+// short (records dropped) or over (duplicates), delete the patient's datasets and upload afresh.
+async function seedSMBGUploadAndConfirm(
+  label: string,
+  patientId: string,
+  uploadOnce: () => Promise<void>,
+  expectedTotal: number,
+  periodKey: string,
+  clinicId: string,
+  creds: Credentials,
+  pollToken: string | null,
+  retry = true // false: wait for the count to settle, then accept it even if short (no delete/re-upload)
+): Promise<void> {
+  console.log(`uploading ${label}`);
+  await uploadOnce();
+  if (!pollToken) return;
+
+  const maxReuploads = 4;
+  const maxPolls = 120; // safety cap (~10 min at the poll interval)
+  // For large SMBG uploads the summary can report "not outdated" while records are still landing
+  // (seen: judged settled at 509/6000, then climbing to 5879 untouched). Only treat the count as
+  // final once it is unchanged for STABLE_POLLS consecutive polls; deleting earlier destroys data
+  // that was still arriving.
+  const STABLE_POLLS = 3;
+  let reuploads = 0;
+  let last: number | null = null;
+  let stable = 0;
+  for (let poll = 0; poll < maxPolls; poll++) {
+    await utils.sleep(SORT_ORDER_POLL_INTERVAL_MS);
+    const s = await bgmPeriodTotal(creds, clinicId, patientId, pollToken, periodKey);
+    if (!s) continue;
+    stable = s.total === last ? stable + 1 : 0;
+    last = s.total;
+    if (s.total === expectedTotal) {
+      console.log(`  ✓ ${label} data complete (${s.total}/${expectedTotal} in ${periodKey})`);
+      return;
+    }
+    if (s.outdated || stable < STABLE_POLLS) continue;
+    if (!retry) {
+      console.log(`  ~ ${label} accepted partial data (${s.total}/${expectedTotal} in ${periodKey}); retries disabled`);
+      return;
+    }
+    if (reuploads >= maxReuploads) break;
+    reuploads++;
+    const removed = await deletePatientDatasets(creds, patientId, pollToken);
+    console.log(
+      `  re-uploading ${label} (${reuploads}/${maxReuploads}) — summary settled at ${s.total}/${expectedTotal} records; deleted ${removed} dataset(s) first`
+    );
+    await uploadOnce();
+    last = null;
+    stable = 0;
+  }
+  console.log(`  ⚠ ${label} STILL incomplete (${last}/${expectedTotal} in ${periodKey})`);
 }
 
 /**
@@ -1484,6 +1578,228 @@ export async function createRoundingBoundaryDashboardOffset(
   );
 }
 
+// ===========================================================================
+// Category placement scenarios with a configurable period length — used by
+// playwright-dashboard-tests dashboards1-4 (data recency / summary period) and dashboards5 (DSA).
+//
+// Reuses the sort-order generators (sortOrderLookup), which are designed so each patient lands in
+// exactly ONE TIDE V2 category (categories are mutually exclusive in priority order), but lets the
+// caller choose how many whole UTC days of the current period to upload (1 / 7 / 14 / 30), so a
+// patient keeps ~100% CGM wear at the summary period under test (14 days of data viewed at a 30-day
+// period would otherwise read as ~47% wear and fall into Low CGM Wear).
+// ===========================================================================
+
+// Repeat a generator's per-day pattern to exactly `days` days (the generators emit identical days).
+function categoryDays(days: number[][], count: number): number[][] {
+  return Array.from({ length: count }, (_, i) => days[i % days.length]);
+}
+
+// Build the SeedPatient for one category patient. `periodDays` sets the current period length;
+// only Drop in TIR also uploads an equal-length previous period (for the TIR delta).
+function categorySeedPatient(categoryKey: string, rank: number, count: number, periodDays: number, fullName: string): SeedPatient | null {
+  const spec = sortOrderLookup[categoryKey];
+  if (!spec) {
+    console.log(`No category generator for "${categoryKey}" — skipping`);
+    return null;
+  }
+  const p = spec.gen(rank, count);
+  return {
+    fullName,
+    cbgValues: p.cbgValues,
+    daysPeriod1: categoryDays(p.daysPeriod1, periodDays),
+    daysPeriod2: categoryDays(p.daysPeriod2, periodDays),
+    needsBothPeriods: categoryKey.toLowerCase().includes("drop"),
+  };
+}
+
+/**
+ * An exact-CGM-wear patient for createCategoryDashboardOffset: all readings in range (4.0 mmol/L),
+ * with `wearPct` percent of the period's 5-minute slots filled. Used for the CGM-wear 70% boundary
+ * (BACK-4487): e.g. ~69.8% raw wear DISPLAYS as 70% (banker's-rounded) and so must not be in
+ * Low CGM Wear, while the patient must still appear in some category (Meeting Targets).
+ */
+export interface WearPatient {
+  name: string; // suffix; the patient is named `<namePrefix>-<name>`
+  wearPct: number; // target raw CGM wear percent over the period
+}
+
+// `periodDays` whole days holding round(wearPct% of the period's slots) in-range readings, spread as
+// evenly as possible across the days (each day starts at 00:00, so the readiness gate still applies).
+// One day is 288 slots, so a 1-day period can only hit wear in steps of ~0.35% — pick wearPct so the
+// rounded count lands where intended (69.8% -> 201/288 = 69.79%; 69.6% would give 200 = 69.44%).
+function wearPatientDays(wearPct: number, periodDays: number): number[][] {
+  const total = Math.round((wearPct / 100) * SORT_ORDER_READINGS_PER_DAY * periodDays);
+  const base = Math.floor(total / periodDays);
+  let rem = total - base * periodDays;
+  return Array.from({ length: periodDays }, () => sortOrderDay({}, base + (rem-- > 0 ? 1 : 0)));
+}
+
+/**
+ * Seed patients that each land in one known TIDE V2 category, with `periodDays` whole UTC days of
+ * data ending at UTC midnight `offsetTimeMinutes` ago. `categoryCounts` maps a category key (a
+ * sortOrderLookup key, e.g. "Very Low > 1% Time below 3.0 mmol/L") to how many patients to create.
+ * Patients are named `<namePrefix>-<slug>` (or `<namePrefix>-<slug>-r<k>` when count > 1, rank 0 =
+ * most severe), so a test can tell which batch each row came from. Seeding uses the shared parallel
+ * pool + per-patient ingestion confirmation (re-upload if records were dropped).
+ *
+ * `wearPatients` optionally adds exact-CGM-wear patients (see {@link WearPatient}) to the batch, for
+ * boundary cases the category generators can't express (e.g. the 70% wear boundary, BACK-4487).
+ */
+export async function createCategoryDashboardOffset(
+  categoryCounts: Record<string, number>,
+  periodDays: number,
+  offsetTimeMinutes: number,
+  namePrefix: string,
+  clinicId: string,
+  tagId: string,
+  creds: Credentials,
+  wearPatients: WearPatient[] = []
+) {
+  const seedPatients: SeedPatient[] = [];
+  for (const key in categoryCounts) {
+    const n = categoryCounts[key];
+    const slug = sortOrderLookup[key]?.slug ?? "unknown";
+    for (let rank = 0; rank < n; rank++) {
+      const fullName = n > 1 ? `${namePrefix}-${slug}-r${rank}` : `${namePrefix}-${slug}`;
+      const sp = categorySeedPatient(key, rank, n, periodDays, fullName);
+      if (sp) seedPatients.push(sp);
+    }
+  }
+  for (const w of wearPatients) {
+    const days = wearPatientDays(w.wearPct, periodDays);
+    const actual = (days.reduce((a, d) => a + d.reduce((x, y) => x + y, 0), 0) / (SORT_ORDER_READINGS_PER_DAY * periodDays)) * 100;
+    console.log(`  wear patient ${namePrefix}-${w.name}: target ${w.wearPct}% -> raw ${actual.toFixed(2)}%`);
+    seedPatients.push({
+      fullName: `${namePrefix}-${w.name}`,
+      cbgValues: SORT_ORDER_CBG_VALUES,
+      daysPeriod1: days,
+      daysPeriod2: days,
+      needsBothPeriods: false,
+    });
+  }
+
+  console.log(`Creating ${seedPatients.length} category patients (${periodDays}-day period, prefix ${namePrefix})`);
+  const patientIds: string[] = [];
+  for (const p of seedPatients) {
+    const payload = {
+      password: "tidepool",
+      birthDate: "2000-01-01",
+      fullName: p.fullName,
+      tags: [],
+      connectDexcom: false,
+    };
+    const patientId = await createPatient.createPatient<typeof payload>(creds, clinicId, payload);
+    if (patientId) {
+      p.patientId = patientId;
+      patientIds.push(patientId);
+    }
+  }
+
+  addTag.addTag(creds, clinicId, patientIds, tagId);
+  await utils.sleep(20000);
+
+  const end = new Date(Date.now() - offsetTimeMinutes * 60000);
+  end.setUTCHours(0, 0, 0, 0);
+
+  const pollToken = await sortOrderLogin(creds);
+  if (!pollToken) console.log("Could not obtain a poll token; seeding WITHOUT ingestion verification");
+
+  await seedRunPool(seedPatients, SORT_ORDER_UPLOAD_CONCURRENCY, (p) =>
+    seedUploadAndConfirm(p, end, clinicId, creds, pollToken)
+  );
+}
+
+/**
+ * DSA (personal account) variant of {@link createCategoryDashboardOffset}: upload one patient's
+ * worth of category data (`categoryKey`, a sortOrderLookup key) to the account `dsaCreds` logs
+ * into — `periodDays` whole UTC days ending at UTC midnight `offsetTimeMinutes` ago (plus an equal
+ * previous period for Drop in TIR). There is no clinic summary to poll before the account is shared
+ * with a clinic, so the caller confirms placement on the dashboard afterwards.
+ */
+export async function createDSACategoryData(
+  categoryKey: string,
+  periodDays: number,
+  offsetTimeMinutes: number,
+  dsaCreds: Credentials
+) {
+  const p = categorySeedPatient(categoryKey, 0, 1, periodDays, categoryKey);
+  if (!p) throw new Error(`No category generator for "${categoryKey}"`);
+
+  const end = new Date(Date.now() - offsetTimeMinutes * 60000);
+  end.setUTCHours(0, 0, 0, 0);
+  const uploadDays = p.needsBothPeriods ? [...p.daysPeriod1, ...p.daysPeriod2] : p.daysPeriod2;
+  const start = new Date(end.getTime() - 1440 * uploadDays.length * 60000);
+  const uploadOnce = () => uploadToCustodial.uploadToDSAPerDay(start, end, p.cbgValues, uploadDays, dsaCreds);
+
+  console.log(`uploading DSA ${categoryKey}`);
+  await uploadOnce();
+
+  // Readiness gate, same rules as seedUploadAndConfirm but read through the account's OWN summary
+  // (the patient has not joined a clinic yet): qa2 drops the OLDEST records of a large upload, which
+  // for Drop in TIR removes the previous period and with it the drop (seen 2026-12-11: the invited
+  // Drop patient never reached the Drop category). Complete = firstData reaches the first upload slot.
+  // A CGM re-upload is safe: the CGM summary ignores records at already-present times.
+  const session = await dsaLogin(dsaCreds);
+  if (!session) {
+    console.log(`  ⚠ could not log in as the DSA account to confirm ingestion`);
+    return;
+  }
+  const completeBefore = start.getTime() + 5 * 60000;
+  const maxReuploads = 4;
+  const maxPolls = 72; // safety cap (~6 min at the poll interval)
+  let reuploads = 0;
+  for (let poll = 0; poll < maxPolls; poll++) {
+    await utils.sleep(SORT_ORDER_POLL_INTERVAL_MS);
+    const s = await ownCgmSummary(dsaCreds, session);
+    if (!s) continue; // no summary yet
+    if (s.firstData && s.firstData.getTime() <= completeBefore) {
+      console.log(`  ✓ DSA ${categoryKey} data complete`);
+      return;
+    }
+    if (s.outdated) continue;
+    if (reuploads >= maxReuploads) break;
+    reuploads++;
+    console.log(`  re-uploading DSA ${categoryKey} (${reuploads}/${maxReuploads}) — summary settled but incomplete`);
+    await uploadOnce();
+  }
+  console.log(`  ⚠ DSA ${categoryKey} STILL incomplete`);
+}
+
+async function dsaLogin(creds: Credentials): Promise<{ token: string; userId: string } | null> {
+  try {
+    const r = await fetch(`${creds.baseUrl}/auth/login`, {
+      method: "POST",
+      headers: { Authorization: `Basic ${btoa(`${creds.userName}:${creds.password}`)}` },
+    });
+    const token = r.headers.get("X-Tidepool-Session-Token");
+    const userId = r.ok ? (await r.json())?.userid : null;
+    return token && userId ? { token, userId } : null;
+  } catch {
+    return null;
+  }
+}
+
+// The account's own CGM summary (GET /v1/summaries/cgm/{userId}); null until one exists.
+async function ownCgmSummary(
+  creds: Credentials,
+  session: { token: string; userId: string }
+): Promise<{ firstData: Date | null; outdated: boolean } | null> {
+  try {
+    const r = await fetch(`${creds.baseUrl}/v1/summaries/cgm/${session.userId}`, {
+      headers: { "X-Tidepool-Session-Token": session.token, Accept: "application/json" },
+    });
+    if (!r.ok) return null;
+    const dates = (await r.json())?.dates;
+    if (!dates) return null;
+    const outdated =
+      dates.hasOutdatedSince != null ||
+      (Array.isArray(dates.outdatedReason) && dates.outdatedReason.length > 0);
+    return { firstData: dates.firstData ? new Date(dates.firstData) : null, outdated };
+  } catch {
+    return null;
+  }
+}
+
 export async function createCGMUseDashboardOffset(
   multiplier: number,
   cgmUse: number,
@@ -1612,47 +1928,48 @@ export async function createSMBGDashboardOffset(
     }
   }
 
-  let tagResult = addTag.addTag(creds, clinicId, patientIds, tagId);
-  await utils.sleep(20000);
-  let patientCounter = 0;
-  
+  await addTag.addTag(creds, clinicId, patientIds, tagId);
+
   // Align to midnight UTC to ensure consistent day counts
   const end = new Date(Date.now() - offsetTimeMinutes * 60000);
   end.setUTCHours(0, 0, 0, 0);
-  
+
   const start2 = new Date(end.getTime() - 1440 * periodLength * 60000);
   const end2 = new Date(end.getTime());
   const start1 = new Date(end.getTime() - 1440 * 2 * periodLength * 60000);
   const end1 = new Date(end.getTime() - 1440 * periodLength * 60000);
 
+  // One job per patient, in creation order (patientIds[i] belongs to the i-th key instance).
+  const jobs: { key: string; patientId: string }[] = [];
+  let patientCounter = 0;
   for (const key in smbgCounts) {
     for (let i = 0; i < smbgCounts[key]; i++) {
-      console.log("patientId", patientIds[patientCounter]);
-      console.log(end);
-      console.log(end2);
-      await uploadToCustodial.uploadSMBGToCustodial(
-        start1,
-        end1,
-        clinicId,
-        smbgLookup[key][0][0],
-        smbgLookup[key][0][1],
-        patientIds[patientCounter],
-        creds,
-        interval
-      );
-      await uploadToCustodial.uploadSMBGToCustodial(
-        start2,
-        end2,
-        clinicId,
-        smbgLookup[key][1][0],
-        smbgLookup[key][1][1],
-        patientIds[patientCounter],
-        creds,
-        interval
-      );
-      patientCounter++;
+      const patientId = patientIds[patientCounter++];
+      if (patientId) jobs.push({ key, patientId });
     }
   }
+
+  const pollToken = await sortOrderLogin(creds);
+  await seedRunPool(jobs, SEED_POOL_CONCURRENCY, ({ key, patientId }) =>
+    seedSMBGUploadAndConfirm(
+      `${key} | ${patientId}`,
+      patientId,
+      async () => {
+        await uploadToCustodial.uploadSMBGToCustodial(
+          start1, end1, clinicId, smbgLookup[key][0][0], smbgLookup[key][0][1], patientId, creds, interval
+        );
+        await uploadToCustodial.uploadSMBGToCustodial(
+          start2, end2, clinicId, smbgLookup[key][1][0], smbgLookup[key][1][1], patientId, creds, interval
+        );
+      },
+      // The dashboard reads the current period: readings/day x days, exactly (data is UTC-day aligned).
+      smbgLookup[key][1][1] * periodLength,
+      `${periodLength}d`,
+      clinicId,
+      creds,
+      pollToken
+    )
+  );
 }
 
 export async function createLowAndHighSMBGDashboardOffset(
@@ -1684,41 +2001,59 @@ export async function createLowAndHighSMBGDashboardOffset(
     }
   }
 
-  let tagResult = addTag.addTag(creds, clinicId, patientIds, tagId);
-  await utils.sleep(20000);
-  let patientCounter = 0;
+  await addTag.addTag(creds, clinicId, patientIds, tagId);
+
+  // Align to midnight UTC (like createSMBGDashboardOffset) so the summary's period window lines up
+  // with the uploaded days and the expected record count below is exact.
   const end = new Date(Date.now() - offsetTimeMinutes * 60000);
+  end.setUTCHours(0, 0, 0, 0);
   const start2 = new Date(end.getTime() - 1440 * periodLength * 60000);
   const end2 = new Date(end.getTime());
   const start1 = new Date(end.getTime() - 1440 * 2 * periodLength * 60000);
   const end1 = new Date(end.getTime() - 1440 * periodLength * 60000);
 
+  const jobs: { key: string; patientId: string }[] = [];
+  let patientCounter = 0;
   for (const key in smbgCounts) {
     for (let i = 0; i < smbgCounts[key]; i++) {
-      console.log("patientId", patientIds[patientCounter]);
-      console.log(end);
-      console.log(end2);
-      await uploadToCustodial.uploadLowAndHighSMBGToCustodial(
-        start1,
-        end1,
-        clinicId,
-        smbgLowAndHighLookup[key][0][0],
-        smbgLowAndHighLookup[key][0][1],
-        patientIds[patientCounter],
-        creds
-      );
-      await uploadToCustodial.uploadLowAndHighSMBGToCustodial(
-        start2,
-        end2,
-        clinicId,
-        smbgLowAndHighLookup[key][1][0],
-        smbgLowAndHighLookup[key][1][1],
-        patientIds[patientCounter],
-        creds
-      );
-      patientCounter++;
+      const patientId = patientIds[patientCounter++];
+      if (patientId) jobs.push({ key, patientId });
     }
   }
+
+  const pollToken = await sortOrderLogin(creds);
+  await seedRunPool(jobs, SEED_POOL_CONCURRENCY, ({ key, patientId }) => {
+    const [low, high] = smbgLowAndHighLookup[key][1];
+    // uploadLowAndHighSMBGToCustodial substitutes one in-range reading for a zero count.
+    const perDay = (low || 1) + (high || 1);
+    // Patients above SMBG_PARTIAL_OK_PER_DAY ("100 low, 100 high" = 200/day, 6000 records per 30-day
+    // period, sent as one POST per period) never ingest completely on qa2: on 2026-12-11 they ended
+    // at 2586 and 4215 of 6000 even after four delete-and-re-upload rounds, with counts swinging
+    // between rounds. The dashboards7 check still passes on that partial data, because the Lows and
+    // Highs columns showed 100 / 100, i.e. a per-day figure that does not depend on how many days
+    // landed. So for these patients we wait for the count to settle and accept it instead of
+    // retrying (retries doubled the run time without ever completing). Chunked uploads are the
+    // likely real fix and are tracked separately.
+    const retry = perDay <= SMBG_PARTIAL_OK_PER_DAY;
+    return seedSMBGUploadAndConfirm(
+      `${key} | ${patientId}`,
+      patientId,
+      async () => {
+        await uploadToCustodial.uploadLowAndHighSMBGToCustodial(
+          start1, end1, clinicId, smbgLowAndHighLookup[key][0][0], smbgLowAndHighLookup[key][0][1], patientId, creds
+        );
+        await uploadToCustodial.uploadLowAndHighSMBGToCustodial(
+          start2, end2, clinicId, low, high, patientId, creds
+        );
+      },
+      perDay * periodLength,
+      `${periodLength}d`,
+      clinicId,
+      creds,
+      pollToken,
+      retry
+    );
+  });
 }
 
 export async function createSourceDashboard(clinicId: string, creds: Credentials) {
