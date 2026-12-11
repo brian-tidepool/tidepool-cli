@@ -1114,20 +1114,28 @@ async function sortOrderLogin(creds: Credentials): Promise<string | null> {
     return null;
   }
 }
-async function sortOrderPatientFirstData(
+async function sortOrderPatientSummary(
   creds: Credentials,
   clinicId: string,
   patientId: string,
   token: string
-): Promise<Date | null> {
+): Promise<{ firstData: Date | null; outdated: boolean } | null> {
   try {
     const r = await fetch(`${creds.baseUrl}/v1/clinics/${clinicId}/patients/${patientId}`, {
       headers: { "X-Tidepool-Session-Token": token, Accept: "application/json" },
     });
     if (!r.ok) return null;
     const p: any = await r.json();
-    const fd = p?.summary?.cgmStats?.dates?.firstData;
-    return fd ? new Date(fd) : null;
+    const dates = p?.summary?.cgmStats?.dates;
+    if (!dates) return null; // no summary computed yet -> treat as still calculating
+    const firstData = dates.firstData ? new Date(dates.firstData) : null;
+    // A summary pending (re)calculation after an upload is "outdated" until the worker finishes.
+    // We must NOT re-upload while it is outdated (the data may just not be reflected yet); we only
+    // re-upload once the summary has FINISHED calculating but is still incomplete (records dropped).
+    const outdated =
+      dates.hasOutdatedSince === true ||
+      (Array.isArray(dates.outdatedReason) && dates.outdatedReason.length > 0);
+    return { firstData, outdated };
   } catch {
     return null;
   }
@@ -1224,23 +1232,33 @@ export async function createSortOrderDashboardOffset(
 
     console.log(`uploading ${p.fullName} | section "${p.section}" | ${p.patientId}`);
     await uploadOnce();
-
     if (!pollToken) return;
-    const maxAttempts = 5;
+
+    // Poll the summary. Three outcomes each tick:
+    //   - firstData reaches back the full window  -> complete, done.
+    //   - summary still OUTDATED (recalculating)  -> wait (do NOT re-upload prematurely).
+    //   - summary SETTLED but data still short     -> records were dropped, re-upload (bounded).
+    // Re-uploading only when the summary has finished calculating avoids the premature re-uploads
+    // that were adding ingestion load (and runtime).
+    const maxReuploads = 4;
+    const maxPolls = 72; // safety cap (~6 min at the poll interval)
+    let reuploads = 0;
     let complete = false;
-    for (let attempt = 1; attempt <= maxAttempts && !complete; attempt++) {
-      for (let poll = 0; poll < 6; poll++) {
-        await utils.sleep(SORT_ORDER_POLL_INTERVAL_MS);
-        const fd = await sortOrderPatientFirstData(creds, clinicId, p.patientId, pollToken);
-        if (fd && fd.getTime() <= completeBefore) {
-          complete = true;
-          break;
-        }
+    for (let poll = 0; poll < maxPolls && !complete; poll++) {
+      await utils.sleep(SORT_ORDER_POLL_INTERVAL_MS);
+      const s = await sortOrderPatientSummary(creds, clinicId, p.patientId, pollToken);
+      if (!s) continue; // no summary yet -> keep waiting
+      if (s.firstData && s.firstData.getTime() <= completeBefore) {
+        complete = true;
+        break;
       }
-      if (!complete && attempt < maxAttempts) {
-        console.log(`  re-uploading ${p.fullName} (attempt ${attempt + 1}/${maxAttempts})`);
-        await uploadOnce();
-      }
+      if (s.outdated) continue; // still (re)calculating -> wait, don't re-upload
+      // Settled but incomplete -> ingestion dropped records; re-upload (which marks it outdated
+      // again, so subsequent ticks wait for the recalculation).
+      if (reuploads >= maxReuploads) break;
+      reuploads++;
+      console.log(`  re-uploading ${p.fullName} (${reuploads}/${maxReuploads}) — summary settled but incomplete`);
+      await uploadOnce();
     }
     console.log(complete ? `  ✓ ${p.fullName} data complete` : `  ⚠ ${p.fullName} STILL incomplete`);
   };
