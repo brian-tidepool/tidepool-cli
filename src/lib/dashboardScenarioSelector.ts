@@ -1579,6 +1579,95 @@ export async function createRoundingBoundaryDashboardOffset(
 }
 
 // ===========================================================================
+// Overlapping-range scenarios — used by playwright-dashboard-tests dashboards19.
+//
+// The summary's "any low" range (< 70 mg/dL) includes "very low" (< 54 mg/dL), and "any high"
+// (> 180 mg/dL) includes "very high" (> 250 mg/dL) (platform summary/types/glucose.go). Each patient
+// here mixes readings from the narrow range and the rest of the wider range, so a test can check
+// that the TIDE Low / High categories are judged on the combined total.
+// ===========================================================================
+
+/**
+ * One patient of {@link createRangeMixDashboardOffset}: the percent of the period's readings in each
+ * band. Bands do not overlap; the rest of the readings are in range (4.0 mmol/L). CGM wear is 100%.
+ */
+export interface RangeMixPatient {
+  fullName: string;
+  veryLowPct?: number; // 2.9 mmol/L = 52 mg/dL (< 54: counts toward very low AND any low)
+  lowPct?: number; // 3.1 mmol/L = 56 mg/dL (54-69: counts toward any low only)
+  highPct?: number; // 10.2 mmol/L = 184 mg/dL (181-250: counts toward any high only)
+  veryHighPct?: number; // 14.0 mmol/L = 252 mg/dL (> 250: counts toward very high AND any high)
+}
+
+/**
+ * Seed patients whose readings mix several glucose bands in exact proportions, with `periodDays`
+ * whole UTC days of data at 100% CGM wear ending at UTC midnight `offsetTimeMinutes` ago. Each
+ * band's percent is converted to a whole number of readings over the period (288/day) and spread
+ * evenly across the days. Uses the shared parallel pool + per-patient ingestion confirmation.
+ */
+export async function createRangeMixDashboardOffset(
+  patients: RangeMixPatient[],
+  periodDays: number,
+  offsetTimeMinutes: number,
+  clinicId: string,
+  tagId: string,
+  creds: Credentials
+) {
+  const total = SORT_ORDER_READINGS_PER_DAY * periodDays;
+  const toCount = (pct = 0) => Math.round((pct / 100) * total);
+  const spread = (count: number): number[] => {
+    const base = Math.floor(count / periodDays);
+    let rem = count - base * periodDays;
+    return Array.from({ length: periodDays }, () => base + (rem-- > 0 ? 1 : 0));
+  };
+  const pct = (n: number) => `${((n / total) * 100).toFixed(3)}%`;
+
+  // SORT_ORDER_CBG_VALUES buckets: 0 = 2.9, 1 = 3.1, 4 = 10.2, 5 = 14.0 (2 = 4.0 in range).
+  const seedPatients: SeedPatient[] = patients.map((p) => {
+    const counts = { 0: toCount(p.veryLowPct), 1: toCount(p.lowPct), 4: toCount(p.highPct), 5: toCount(p.veryHighPct) };
+    const perDay = Object.fromEntries(Object.entries(counts).map(([b, n]) => [b, spread(n)]));
+    const days = Array.from({ length: periodDays }, (_, d) =>
+      sortOrderDay({ 0: perDay[0][d], 1: perDay[1][d], 4: perDay[4][d], 5: perDay[5][d] }, SORT_ORDER_READINGS_PER_DAY)
+    );
+    console.log(
+      `  ${p.fullName}: very low ${pct(counts[0])}, any low ${pct(counts[0] + counts[1])}, ` +
+        `very high ${pct(counts[5])}, any high ${pct(counts[4] + counts[5])}`
+    );
+    return { fullName: p.fullName, cbgValues: SORT_ORDER_CBG_VALUES, daysPeriod1: days, daysPeriod2: days, needsBothPeriods: false };
+  });
+
+  console.log(`Creating ${seedPatients.length} range-mix patients (${periodDays}-day period)`);
+  const patientIds: string[] = [];
+  for (const p of seedPatients) {
+    const payload = {
+      password: "tidepool",
+      birthDate: "2000-01-01",
+      fullName: p.fullName,
+      tags: [],
+      connectDexcom: false,
+    };
+    const patientId = await createPatient.createPatient<typeof payload>(creds, clinicId, payload);
+    if (patientId) {
+      p.patientId = patientId;
+      patientIds.push(patientId);
+    }
+  }
+
+  addTag.addTag(creds, clinicId, patientIds, tagId);
+  await utils.sleep(20000);
+
+  const end = new Date(Date.now() - offsetTimeMinutes * 60000);
+  end.setUTCHours(0, 0, 0, 0);
+
+  const pollToken = await sortOrderLogin(creds);
+  if (!pollToken) console.log("Could not obtain a poll token; seeding WITHOUT ingestion verification");
+
+  await seedRunPool(seedPatients, SORT_ORDER_UPLOAD_CONCURRENCY, (p) =>
+    seedUploadAndConfirm(p, end, clinicId, creds, pollToken)
+  );
+}
+
+// ===========================================================================
 // Category placement scenarios with a configurable period length — used by
 // playwright-dashboard-tests dashboards1-4 (data recency / summary period) and dashboards5 (DSA).
 //
