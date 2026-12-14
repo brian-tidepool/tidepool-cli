@@ -1597,13 +1597,19 @@ export interface RangeMixPatient {
   lowPct?: number; // 3.1 mmol/L = 56 mg/dL (54-69: counts toward any low only)
   highPct?: number; // 10.2 mmol/L = 184 mg/dL (181-250: counts toward any high only)
   veryHighPct?: number; // 14.0 mmol/L = 252 mg/dL (> 250: counts toward very high AND any high)
+  /**
+   * Band mix for an equal-length PREVIOUS period, uploaded before the current one. Give it to
+   * produce a time-in-range change (Drop in TIR); `{}` means 100% in range. Omit for no previous data.
+   */
+  previous?: Omit<RangeMixPatient, "fullName" | "previous">;
 }
 
 /**
  * Seed patients whose readings mix several glucose bands in exact proportions, with `periodDays`
  * whole UTC days of data at 100% CGM wear ending at UTC midnight `offsetTimeMinutes` ago. Each
  * band's percent is converted to a whole number of readings over the period (288/day) and spread
- * evenly across the days. Uses the shared parallel pool + per-patient ingestion confirmation.
+ * evenly across the days. A patient with `previous` also gets an equal previous period before the
+ * current one. Uses the shared parallel pool + per-patient ingestion confirmation.
  */
 export async function createRangeMixDashboardOffset(
   patients: RangeMixPatient[],
@@ -1623,17 +1629,28 @@ export async function createRangeMixDashboardOffset(
   const pct = (n: number) => `${((n / total) * 100).toFixed(3)}%`;
 
   // SORT_ORDER_CBG_VALUES buckets: 0 = 2.9, 1 = 3.1, 4 = 10.2, 5 = 14.0 (2 = 4.0 in range).
-  const seedPatients: SeedPatient[] = patients.map((p) => {
-    const counts = { 0: toCount(p.veryLowPct), 1: toCount(p.lowPct), 4: toCount(p.highPct), 5: toCount(p.veryHighPct) };
-    const perDay = Object.fromEntries(Object.entries(counts).map(([b, n]) => [b, spread(n)]));
-    const days = Array.from({ length: periodDays }, (_, d) =>
+  const bandDays = (label: string, b: Omit<RangeMixPatient, "fullName" | "previous">): number[][] => {
+    const counts = { 0: toCount(b.veryLowPct), 1: toCount(b.lowPct), 4: toCount(b.highPct), 5: toCount(b.veryHighPct) };
+    const perDay = Object.fromEntries(Object.entries(counts).map(([k, n]) => [k, spread(n)]));
+    const inRange = total - counts[0] - counts[1] - counts[4] - counts[5];
+    console.log(
+      `  ${label}: very low ${pct(counts[0])}, any low ${pct(counts[0] + counts[1])}, ` +
+        `very high ${pct(counts[5])}, any high ${pct(counts[4] + counts[5])}, in range ${pct(inRange)}`
+    );
+    return Array.from({ length: periodDays }, (_, d) =>
       sortOrderDay({ 0: perDay[0][d], 1: perDay[1][d], 4: perDay[4][d], 5: perDay[5][d] }, SORT_ORDER_READINGS_PER_DAY)
     );
-    console.log(
-      `  ${p.fullName}: very low ${pct(counts[0])}, any low ${pct(counts[0] + counts[1])}, ` +
-        `very high ${pct(counts[5])}, any high ${pct(counts[4] + counts[5])}`
-    );
-    return { fullName: p.fullName, cbgValues: SORT_ORDER_CBG_VALUES, daysPeriod1: days, daysPeriod2: days, needsBothPeriods: false };
+  };
+  const seedPatients: SeedPatient[] = patients.map((p) => {
+    const current = bandDays(p.fullName, p);
+    const previous = p.previous ? bandDays(`${p.fullName} (previous period)`, p.previous) : current;
+    return {
+      fullName: p.fullName,
+      cbgValues: SORT_ORDER_CBG_VALUES,
+      daysPeriod1: previous,
+      daysPeriod2: current,
+      needsBothPeriods: !!p.previous,
+    };
   });
 
   console.log(`Creating ${seedPatients.length} range-mix patients (${periodDays}-day period)`);
