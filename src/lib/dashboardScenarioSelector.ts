@@ -1106,7 +1106,7 @@ async function sortOrderPatientSummary(
   clinicId: string,
   patientId: string,
   token: string
-): Promise<{ firstData: Date | null; outdated: boolean } | null> {
+): Promise<{ firstData: Date | null; outdated: boolean; cgmPeriods: Record<string, any> } | null> {
   try {
     const r = await fetch(`${creds.baseUrl}/v1/clinics/${clinicId}/patients/${patientId}`, {
       headers: { "X-Tidepool-Session-Token": token, Accept: "application/json" },
@@ -1114,6 +1114,7 @@ async function sortOrderPatientSummary(
     if (!r.ok) return null;
     const p: any = await r.json();
     const dates = p?.summary?.cgmStats?.dates;
+    const cgmPeriods = p?.summary?.cgmStats?.periods ?? {};
     if (!dates) return null; // no summary computed yet -> treat as still calculating
     const firstData = dates.firstData ? new Date(dates.firstData) : null;
     // A summary pending (re)calculation after an upload is "outdated" until the worker finishes.
@@ -1122,7 +1123,7 @@ async function sortOrderPatientSummary(
     const outdated =
       dates.hasOutdatedSince === true ||
       (Array.isArray(dates.outdatedReason) && dates.outdatedReason.length > 0);
-    return { firstData, outdated };
+    return { firstData, outdated, cgmPeriods };
   } catch {
     return null;
   }
@@ -1137,6 +1138,10 @@ interface SeedPatient {
   daysPeriod1: number[][]; // one sub-array per day, indexed by cbgValues
   daysPeriod2: number[][];
   needsBothPeriods: boolean;
+  // Optional stricter readiness check: the summary period (e.g. "14d") must hold exactly `records`
+  // CGM readings. For boundary cases one reading away from flipping, where a record dropped from the
+  // middle of the window (which the firstData check can't see) would change the outcome.
+  expectedCgmRecords?: { period: string; records: number };
 }
 
 // Upload + confirm ONE patient: upload its data, then poll its summary until the full history
@@ -1182,8 +1187,18 @@ async function seedUploadAndConfirm(
     await utils.sleep(SORT_ORDER_POLL_INTERVAL_MS);
     const s = await sortOrderPatientSummary(creds, clinicId, p.patientId, pollToken);
     if (!s) continue; // no summary yet -> keep waiting
-    if (s.firstData && s.firstData.getTime() <= completeBefore) {
+    const exp = p.expectedCgmRecords;
+    const gotRecords: number | undefined = exp ? s.cgmPeriods?.[exp.period]?.timeCGMUseRecords : undefined;
+    // With an exact count, also wait until the summary is settled: a re-upload marks it outdated
+    // again, and an outdated patient can be missing from the TIDE / Patient List queries for a while.
+    const recordsOk = !exp || (gotRecords === exp.records && !s.outdated);
+    if (s.firstData && s.firstData.getTime() <= completeBefore && recordsOk) {
       complete = true;
+      break;
+    }
+    if (exp && !s.outdated && gotRecords !== undefined && gotRecords > exp.records) {
+      // More records than uploaded: re-uploading can't fix that, so stop and report it.
+      console.log(`  ⚠ ${p.fullName}: ${exp.period} has ${gotRecords} CGM records, expected ${exp.records}`);
       break;
     }
     if (s.outdated) continue; // still (re)calculating -> wait, don't re-upload
@@ -1193,6 +1208,10 @@ async function seedUploadAndConfirm(
     await uploadOnce();
   }
   console.log(complete ? `  ✓ ${p.fullName} data complete` : `  ⚠ ${p.fullName} STILL incomplete`);
+  if (!complete && p.expectedCgmRecords) {
+    // Exact-count cases are only valid with exactly the seeded readings, so fail rather than warn.
+    throw new Error(`${p.fullName}: summary never reached exactly ${p.expectedCgmRecords.records} CGM records`);
+  }
 }
 
 // Run `worker` over `items` with a fixed-size parallel pool: each of `concurrency` workers pulls the
@@ -1589,7 +1608,8 @@ export async function createRoundingBoundaryDashboardOffset(
 
 /**
  * One patient of {@link createRangeMixDashboardOffset}: the percent of the period's readings in each
- * band. Bands do not overlap; the rest of the readings are in range (4.0 mmol/L). CGM wear is 100%.
+ * band. Bands do not overlap; the rest of the readings are in range (4.0 mmol/L). CGM wear is 100%
+ * unless createRangeMixDashboardOffset is given `periodReadings`.
  */
 export interface RangeMixPatient {
   fullName: string;
@@ -1610,6 +1630,12 @@ export interface RangeMixPatient {
  * band's percent is converted to a whole number of readings over the period (288/day) and spread
  * evenly across the days. A patient with `previous` also gets an equal previous period before the
  * current one. Uses the shared parallel pool + per-patient ingestion confirmation.
+ *
+ * `periodReadings` (optional) sets the total readings per period instead of 288/day, spread evenly
+ * across the days; band percents are then taken of that total. Use it to hit percents the full-wear
+ * total can't express exactly: e.g. 4000 readings over 14 days makes one reading 0.025%, so 0.5%,
+ * 4.5% and 24.5% are exact. With it set, each patient's readiness gate also requires the summary's
+ * `${periodDays}d` period to hold exactly `periodReadings` CGM records.
  */
 export async function createRangeMixDashboardOffset(
   patients: RangeMixPatient[],
@@ -1617,9 +1643,10 @@ export async function createRangeMixDashboardOffset(
   offsetTimeMinutes: number,
   clinicId: string,
   tagId: string,
-  creds: Credentials
+  creds: Credentials,
+  periodReadings?: number
 ) {
-  const total = SORT_ORDER_READINGS_PER_DAY * periodDays;
+  const total = periodReadings ?? SORT_ORDER_READINGS_PER_DAY * periodDays;
   const toCount = (pct = 0) => Math.round((pct / 100) * total);
   const spread = (count: number): number[] => {
     const base = Math.floor(count / periodDays);
@@ -1627,18 +1654,30 @@ export async function createRangeMixDashboardOffset(
     return Array.from({ length: periodDays }, () => base + (rem-- > 0 ? 1 : 0));
   };
   const pct = (n: number) => `${((n / total) * 100).toFixed(3)}%`;
+  const dayTotals = spread(total);
+  const exactCounts = periodReadings !== undefined;
 
   // SORT_ORDER_CBG_VALUES buckets: 0 = 2.9, 1 = 3.1, 4 = 10.2, 5 = 14.0 (2 = 4.0 in range).
   const bandDays = (label: string, b: Omit<RangeMixPatient, "fullName" | "previous">): number[][] => {
     const counts = { 0: toCount(b.veryLowPct), 1: toCount(b.lowPct), 4: toCount(b.highPct), 5: toCount(b.veryHighPct) };
+    if (exactCounts) {
+      // An exact-count case must convert to a whole reading count, or its percent isn't the one asked for.
+      for (const [band, pctIn] of [[0, b.veryLowPct], [1, b.lowPct], [4, b.highPct], [5, b.veryHighPct]] as const) {
+        const want = ((pctIn ?? 0) / 100) * total;
+        if (Math.abs(want - counts[band]) > 1e-6) {
+          throw new Error(`${label}: ${pctIn}% of ${total} readings is ${want}, not a whole reading count`);
+        }
+      }
+    }
     const perDay = Object.fromEntries(Object.entries(counts).map(([k, n]) => [k, spread(n)]));
     const inRange = total - counts[0] - counts[1] - counts[4] - counts[5];
     console.log(
       `  ${label}: very low ${pct(counts[0])}, any low ${pct(counts[0] + counts[1])}, ` +
-        `very high ${pct(counts[5])}, any high ${pct(counts[4] + counts[5])}, in range ${pct(inRange)}`
+        `very high ${pct(counts[5])}, any high ${pct(counts[4] + counts[5])}, in range ${pct(inRange)}` +
+        (exactCounts ? ` (${counts[0]}/${counts[0] + counts[1]}/${counts[5]}/${counts[4] + counts[5]} of ${total})` : "")
     );
     return Array.from({ length: periodDays }, (_, d) =>
-      sortOrderDay({ 0: perDay[0][d], 1: perDay[1][d], 4: perDay[4][d], 5: perDay[5][d] }, SORT_ORDER_READINGS_PER_DAY)
+      sortOrderDay({ 0: perDay[0][d], 1: perDay[1][d], 4: perDay[4][d], 5: perDay[5][d] }, dayTotals[d])
     );
   };
   const seedPatients: SeedPatient[] = patients.map((p) => {
@@ -1650,10 +1689,13 @@ export async function createRangeMixDashboardOffset(
       daysPeriod1: previous,
       daysPeriod2: current,
       needsBothPeriods: !!p.previous,
+      expectedCgmRecords: exactCounts ? { period: `${periodDays}d`, records: total } : undefined,
     };
   });
 
-  console.log(`Creating ${seedPatients.length} range-mix patients (${periodDays}-day period)`);
+  console.log(
+    `Creating ${seedPatients.length} range-mix patients (${periodDays}-day period, ${total} readings/period)`
+  );
   const patientIds: string[] = [];
   for (const p of seedPatients) {
     const payload = {
