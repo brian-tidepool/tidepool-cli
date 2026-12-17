@@ -1773,21 +1773,61 @@ export interface WearPatient {
   // patient's data meets Low; the rest stay in range. E.g. WEB-1638: < 70% wear at 24 hours must keep
   // such a patient out of Low because the 1-day summary withholds its time-in-range percents.
   lowPct?: number;
+  // Optional exact number of each day's readings at 2.9 mmol/L (52 mg/dL: very low, and so also any
+  // low), e.g. BACK-4487: 201 readings with 10 very low must land in Very Low at 24 hours.
+  veryLowReadings?: number;
+  // Optional exact number of each day's readings at 10.2 mmol/L (184 mg/dL: high, not very high).
+  highReadings?: number;
+  // Optional equal-length PREVIOUS period of all-in-range readings at this wear, uploaded before the
+  // current one, for a time-in-range change. E.g. BACK-4487: a previous day at 201 readings (69.79%)
+  // must still count toward % Change in TIR.
+  previous?: { wearPct: number };
 }
 
-// `periodDays` whole days holding round(wearPct% of the period's slots) in-range readings, spread as
-// evenly as possible across the days (each day starts at 00:00, so the readiness gate still applies).
+// `periodDays` whole days holding round(wearPct% of the period's slots) readings, spread as evenly
+// as possible across the days (each day starts at 00:00, so the readiness gate still applies), in
+// range except for the optional low / very-low / high readings.
 // One day is 288 slots, so a 1-day period can only hit wear in steps of ~0.35% — pick wearPct so the
-// rounded count lands where intended (69.8% -> 201/288 = 69.79%; 69.6% would give 200 = 69.44%).
-function wearPatientDays(wearPct: number, periodDays: number, lowPct = 0): number[][] {
+// rounded count lands where intended (69.8% -> 201/288 = 69.79%; 69.4% -> 200 = 69.44%).
+function wearPatientDays(
+  wearPct: number,
+  periodDays: number,
+  lowPct = 0,
+  veryLowReadings = 0,
+  highReadings = 0
+): number[][] {
   const total = Math.round((wearPct / 100) * SORT_ORDER_READINGS_PER_DAY * periodDays);
   const base = Math.floor(total / periodDays);
   let rem = total - base * periodDays;
   return Array.from({ length: periodDays }, () => {
     const dayTotal = base + (rem-- > 0 ? 1 : 0);
     const low = Math.round((lowPct / 100) * dayTotal);
-    return sortOrderDay(low > 0 ? { 1: low } : {}, dayTotal);
+    if (low + veryLowReadings + highReadings > dayTotal) {
+      throw new Error(`wear patient: ${low + veryLowReadings + highReadings} out-of-range readings exceed ${dayTotal} per day`);
+    }
+    const counts: Record<number, number> = {};
+    if (veryLowReadings > 0) counts[0] = veryLowReadings;
+    if (low > 0) counts[1] = low;
+    if (highReadings > 0) counts[4] = highReadings;
+    return sortOrderDay(counts, dayTotal);
   });
+}
+
+// Current (and optional previous) period days for one WearPatient, with a one-line description.
+function wearPatientSeed(w: WearPatient, periodDays: number): { current: number[][]; previous?: number[][]; note: string } {
+  const current = wearPatientDays(w.wearPct, periodDays, w.lowPct ?? 0, w.veryLowReadings ?? 0, w.highReadings ?? 0);
+  const previous = w.previous ? wearPatientDays(w.previous.wearPct, periodDays) : undefined;
+  const sum = (days: number[][], i?: number) =>
+    days.reduce((a, d) => a + (i === undefined ? d.reduce((x, y) => x + y, 0) : d[i]), 0);
+  const slots = SORT_ORDER_READINGS_PER_DAY * periodDays;
+  const readings = sum(current);
+  const parts = [`${readings} readings (${((readings / slots) * 100).toFixed(2)}% wear)`];
+  const pctOf = (n: number) => `${((n / readings) * 100).toFixed(2)}%`;
+  if (sum(current, 0)) parts.push(`very low ${sum(current, 0)} (${pctOf(sum(current, 0))})`);
+  if (sum(current, 1)) parts.push(`low ${pctOf(sum(current, 1))}`);
+  if (sum(current, 4)) parts.push(`high ${sum(current, 4)} (${pctOf(sum(current, 4))})`);
+  if (previous) parts.push(`previous period ${sum(previous)} readings in range (${((sum(previous) / slots) * 100).toFixed(2)}% wear)`);
+  return { current, previous, note: parts.join(", ") };
 }
 
 /**
@@ -1822,17 +1862,14 @@ export async function createCategoryDashboardOffset(
     }
   }
   for (const w of wearPatients) {
-    const days = wearPatientDays(w.wearPct, periodDays, w.lowPct ?? 0);
-    const actual = (days.reduce((a, d) => a + d.reduce((x, y) => x + y, 0), 0) / (SORT_ORDER_READINGS_PER_DAY * periodDays)) * 100;
-    const lowReadings = days.reduce((a, d) => a + d[1], 0);
-    const lowNote = w.lowPct ? `, low ${((lowReadings / days.reduce((a, d) => a + d.reduce((x, y) => x + y, 0), 0)) * 100).toFixed(2)}% of readings` : "";
-    console.log(`  wear patient ${namePrefix}-${w.name}: target ${w.wearPct}% -> raw ${actual.toFixed(2)}%${lowNote}`);
+    const { current, previous, note } = wearPatientSeed(w, periodDays);
+    console.log(`  wear patient ${namePrefix}-${w.name}: target ${w.wearPct}% -> ${note}`);
     seedPatients.push({
       fullName: `${namePrefix}-${w.name}`,
       cbgValues: SORT_ORDER_CBG_VALUES,
-      daysPeriod1: days,
-      daysPeriod2: days,
-      needsBothPeriods: false,
+      daysPeriod1: previous ?? current,
+      daysPeriod2: current,
+      needsBothPeriods: !!previous,
     });
   }
 
@@ -1882,12 +1919,44 @@ export async function createDSACategoryData(
 ) {
   const p = categorySeedPatient(categoryKey, 0, 1, periodDays, categoryKey);
   if (!p) throw new Error(`No category generator for "${categoryKey}"`);
+  const uploadDays = p.needsBothPeriods ? [...p.daysPeriod1, ...p.daysPeriod2] : p.daysPeriod2;
+  await uploadDSAAndConfirm(categoryKey, p.cbgValues, uploadDays, offsetTimeMinutes, dsaCreds);
+}
 
+/**
+ * DSA (personal account) variant of the exact-wear patients of {@link createCategoryDashboardOffset}:
+ * upload one {@link WearPatient}'s data to the account `dsaCreds` logs into — `periodDays` whole UTC
+ * days ending at UTC midnight `offsetTimeMinutes` ago (plus its previous period, if it has one). Used
+ * for BACK-4487's new-clinic-patient path: a 24-hour summary computed before the account joins a clinic
+ * must still carry its time-in-range percents into the clinic once the share is accepted.
+ */
+export async function createDSAWearData(
+  w: WearPatient,
+  periodDays: number,
+  offsetTimeMinutes: number,
+  dsaCreds: Credentials
+) {
+  const { current, previous, note } = wearPatientSeed(w, periodDays);
+  console.log(`DSA wear patient ${w.name}: target ${w.wearPct}% -> ${note}`);
+  const uploadDays = previous ? [...previous, ...current] : current;
+  await uploadDSAAndConfirm(w.name, SORT_ORDER_CBG_VALUES, uploadDays, offsetTimeMinutes, dsaCreds);
+}
+
+// Upload `uploadDays` (ending at UTC midnight `offsetTimeMinutes` ago) to a DSA account, then gate on
+// the account's own CGM summary reaching back to the first upload slot (re-uploading if records were
+// dropped), as seedUploadAndConfirm does for clinic patients.
+async function uploadDSAAndConfirm(
+  label: string,
+  cbgValues: number[],
+  uploadDays: number[][],
+  offsetTimeMinutes: number,
+  dsaCreds: Credentials
+) {
+  const categoryKey = label;
   const end = new Date(Date.now() - offsetTimeMinutes * 60000);
   end.setUTCHours(0, 0, 0, 0);
-  const uploadDays = p.needsBothPeriods ? [...p.daysPeriod1, ...p.daysPeriod2] : p.daysPeriod2;
   const start = new Date(end.getTime() - 1440 * uploadDays.length * 60000);
-  const uploadOnce = () => uploadToCustodial.uploadToDSAPerDay(start, end, p.cbgValues, uploadDays, dsaCreds);
+  const uploadOnce = () => uploadToCustodial.uploadToDSAPerDay(start, end, cbgValues, uploadDays, dsaCreds);
 
   console.log(`uploading DSA ${categoryKey}`);
   await uploadOnce();
