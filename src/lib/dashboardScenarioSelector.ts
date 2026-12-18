@@ -897,23 +897,9 @@ export async function createPerDayDashboardOffset(
 
   console.log(`Creating ${seedPatients.length} per-day patients`);
   const patientIds: string[] = [];
-  for (const p of seedPatients) {
-    const payload = {
-      password: "tidepool",
-      birthDate: "2000-01-01",
-      fullName: p.fullName,
-      tags: [],
-      connectDexcom: false,
-    };
-    const patientId = await createPatient.createPatient<typeof payload>(creds, clinicId, payload);
-    if (patientId) {
-      p.patientId = patientId;
-      patientIds.push(patientId);
-    }
-  }
-
-  addTag.addTag(creds, clinicId, patientIds, tagId);
-  await utils.sleep(20000);
+  const createdIds = await createAndTagPatients(seedPatients.map((sp) => sp.fullName), clinicId, tagId, creds);
+  seedPatients.forEach((sp, i) => (sp.patientId = createdIds[i]));
+  patientIds.push(...createdIds);
 
   // Anchor the end of period2 at UTC midnight (as createSMBGDashboardOffset does) so every
   // uploaded day is a whole UTC day. Without this the end is an arbitrary wall-clock time,
@@ -1183,10 +1169,21 @@ async function seedUploadAndConfirm(
   const maxPolls = 72; // safety cap (~6 min at the poll interval)
   let reuploads = 0;
   let complete = false;
+  let pollsWithoutSummary = 0;
   for (let poll = 0; poll < maxPolls && !complete; poll++) {
     await utils.sleep(SORT_ORDER_POLL_INTERVAL_MS);
     const s = await sortOrderPatientSummary(creds, clinicId, p.patientId, pollToken);
-    if (!s) continue; // no summary yet -> keep waiting
+    if (!s) {
+      // No summary yet. Normally it appears within a minute; if it never does, the upload itself
+      // was lost (seen on qa2: "Failed to create post"), so upload again rather than wait it out.
+      if (++pollsWithoutSummary < SEED_NO_SUMMARY_REUPLOAD_POLLS || reuploads >= maxReuploads) continue;
+      reuploads++;
+      pollsWithoutSummary = 0;
+      console.log(`  re-uploading ${p.fullName} (${reuploads}/${maxReuploads}) — no summary after the upload`);
+      await uploadOnce();
+      continue;
+    }
+    pollsWithoutSummary = 0;
     const exp = p.expectedCgmRecords;
     const gotRecords: number | undefined = exp ? s.cgmPeriods?.[exp.period]?.timeCGMUseRecords : undefined;
     // With an exact count, also wait until the summary is settled: a re-upload marks it outdated
@@ -1208,9 +1205,14 @@ async function seedUploadAndConfirm(
     await uploadOnce();
   }
   console.log(complete ? `  ✓ ${p.fullName} data complete` : `  ⚠ ${p.fullName} STILL incomplete`);
-  if (!complete && p.expectedCgmRecords) {
-    // Exact-count cases are only valid with exactly the seeded readings, so fail rather than warn.
-    throw new Error(`${p.fullName}: summary never reached exactly ${p.expectedCgmRecords.records} CGM records`);
+  if (!complete) {
+    // Fail the seeding rather than warn: verifying against missing or partial data gives misleading
+    // results (seen: a setup passed with 4 patients holding no data at all).
+    throw new Error(
+      p.expectedCgmRecords
+        ? `${p.fullName}: summary never reached exactly ${p.expectedCgmRecords.records} CGM records`
+        : `${p.fullName}: CGM data still incomplete after ${reuploads} re-upload(s)`
+    );
   }
 }
 
@@ -1221,18 +1223,55 @@ async function seedRunPool<T>(
   concurrency: number,
   worker: (item: T) => Promise<void>
 ): Promise<void> {
+  // Every item runs even if another fails, so no upload is left running in the background; the
+  // failures are then reported together.
   let nextIndex = 0;
+  const errors: string[] = [];
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
     while (true) {
       const i = nextIndex++;
       if (i >= items.length) break;
-      await worker(items[i]);
+      try {
+        await worker(items[i]);
+      } catch (e) {
+        errors.push(e instanceof Error ? e.message : String(e));
+      }
     }
   });
   await Promise.all(workers);
+  if (errors.length) throw new Error(`Seeding failed for ${errors.length} patient(s):\n  ${errors.join("\n  ")}`);
 }
 
 const SEED_POOL_CONCURRENCY = 5;
+// Patients created at once. Creating a patient is one API call with no data ingestion, so it doesn't
+// add to the load that makes qa2 drop records.
+const SEED_CREATE_CONCURRENCY = 5;
+
+// Create the named clinic patients SEED_CREATE_CONCURRENCY at a time, then tag them all and wait for
+// the tagging to finish. Returns their ids in the same order as `fullNames`. Throws if any creation or
+// the tagging fails. (Replaced a one-at-a-time loop plus a fixed 20 s sleep that stood in for the
+// tagging call, which was not awaited.)
+async function createAndTagPatients(fullNames: string[], clinicId: string, tagId: string, creds: Credentials): Promise<string[]> {
+  const ids: string[] = new Array(fullNames.length);
+  await seedRunPool(
+    fullNames.map((fullName, i) => ({ fullName, i })),
+    SEED_CREATE_CONCURRENCY,
+    async ({ fullName, i }) => {
+      const payload = { password: "tidepool", birthDate: "2000-01-01", fullName, tags: [], connectDexcom: false };
+      const id = await createPatient.createPatient<typeof payload>(creds, clinicId, payload);
+      if (!id) throw new Error(`creating patient ${fullName} failed`);
+      ids[i] = id;
+    }
+  );
+  const status = await addTag.addTag(creds, clinicId, ids, tagId);
+  if (status === null || status < 200 || status >= 300) {
+    throw new Error(`tagging ${ids.length} patients failed (status ${status})`);
+  }
+  return ids;
+}
+// Polls (at SORT_ORDER_POLL_INTERVAL_MS, so ~2 min) with no summary at all before an upload is
+// treated as lost and sent again.
+const SEED_NO_SUMMARY_REUPLOAD_POLLS = 24;
 // Largest SMBG readings/day that is still fully confirmed (with retries) by the low/high seeder.
 const SMBG_PARTIAL_OK_PER_DAY = 100;
 
@@ -1308,10 +1347,21 @@ async function seedSMBGUploadAndConfirm(
   let reuploads = 0;
   let last: number | null = null;
   let stable = 0;
+  let pollsWithoutSummary = 0;
   for (let poll = 0; poll < maxPolls; poll++) {
     await utils.sleep(SORT_ORDER_POLL_INTERVAL_MS);
     const s = await bgmPeriodTotal(creds, clinicId, patientId, pollToken, periodKey);
-    if (!s) continue;
+    if (!s) {
+      // No summary at all: the upload was most likely lost, so clear and upload again.
+      if (++pollsWithoutSummary < SEED_NO_SUMMARY_REUPLOAD_POLLS || !retry || reuploads >= maxReuploads) continue;
+      reuploads++;
+      pollsWithoutSummary = 0;
+      const removed = await deletePatientDatasets(creds, patientId, pollToken);
+      console.log(`  re-uploading ${label} (${reuploads}/${maxReuploads}) — no summary after the upload; deleted ${removed} dataset(s) first`);
+      await uploadOnce();
+      continue;
+    }
+    pollsWithoutSummary = 0;
     stable = s.total === last ? stable + 1 : 0;
     last = s.total;
     if (s.total === expectedTotal) {
@@ -1334,6 +1384,7 @@ async function seedSMBGUploadAndConfirm(
     stable = 0;
   }
   console.log(`  ⚠ ${label} STILL incomplete (${last}/${expectedTotal} in ${periodKey})`);
+  throw new Error(`${label}: SMBG data still incomplete (${last}/${expectedTotal} records in ${periodKey})`);
 }
 
 /**
@@ -1566,23 +1617,9 @@ export async function createRoundingBoundaryDashboardOffset(
 
   console.log(`Creating ${seedPatients.length} rounding-boundary patients`);
   const patientIds: string[] = [];
-  for (const p of seedPatients) {
-    const payload = {
-      password: "tidepool",
-      birthDate: "2000-01-01",
-      fullName: p.fullName,
-      tags: [],
-      connectDexcom: false,
-    };
-    const patientId = await createPatient.createPatient<typeof payload>(creds, clinicId, payload);
-    if (patientId) {
-      p.patientId = patientId;
-      patientIds.push(patientId);
-    }
-  }
-
-  addTag.addTag(creds, clinicId, patientIds, tagId);
-  await utils.sleep(20000);
+  const createdIds = await createAndTagPatients(seedPatients.map((sp) => sp.fullName), clinicId, tagId, creds);
+  seedPatients.forEach((sp, i) => (sp.patientId = createdIds[i]));
+  patientIds.push(...createdIds);
 
   // Anchor the end of the period at UTC midnight so every uploaded day is a whole UTC day and the
   // percentages — and therefore the rounding — are deterministic from one run to the next.
@@ -1697,23 +1734,9 @@ export async function createRangeMixDashboardOffset(
     `Creating ${seedPatients.length} range-mix patients (${periodDays}-day period, ${total} readings/period)`
   );
   const patientIds: string[] = [];
-  for (const p of seedPatients) {
-    const payload = {
-      password: "tidepool",
-      birthDate: "2000-01-01",
-      fullName: p.fullName,
-      tags: [],
-      connectDexcom: false,
-    };
-    const patientId = await createPatient.createPatient<typeof payload>(creds, clinicId, payload);
-    if (patientId) {
-      p.patientId = patientId;
-      patientIds.push(patientId);
-    }
-  }
-
-  addTag.addTag(creds, clinicId, patientIds, tagId);
-  await utils.sleep(20000);
+  const createdIds = await createAndTagPatients(seedPatients.map((sp) => sp.fullName), clinicId, tagId, creds);
+  seedPatients.forEach((sp, i) => (sp.patientId = createdIds[i]));
+  patientIds.push(...createdIds);
 
   const end = new Date(Date.now() - offsetTimeMinutes * 60000);
   end.setUTCHours(0, 0, 0, 0);
@@ -1851,55 +1874,73 @@ export async function createCategoryDashboardOffset(
   creds: Credentials,
   wearPatients: WearPatient[] = []
 ) {
-  const seedPatients: SeedPatient[] = [];
-  for (const key in categoryCounts) {
-    const n = categoryCounts[key];
-    const slug = sortOrderLookup[key]?.slug ?? "unknown";
-    for (let rank = 0; rank < n; rank++) {
-      const fullName = n > 1 ? `${namePrefix}-${slug}-r${rank}` : `${namePrefix}-${slug}`;
-      const sp = categorySeedPatient(key, rank, n, periodDays, fullName);
-      if (sp) seedPatients.push(sp);
+  await createCategoryDashboardBatches(
+    [{ categoryCounts, periodDays, offsetTimeMinutes, namePrefix, wearPatients }],
+    clinicId,
+    tagId,
+    creds
+  );
+}
+
+/** One batch for createCategoryDashboardBatches: the arguments of createCategoryDashboardOffset. */
+export interface CategoryBatchSpec {
+  categoryCounts: Record<string, number>;
+  periodDays: number;
+  offsetTimeMinutes: number;
+  namePrefix: string;
+  wearPatients?: WearPatient[];
+}
+
+/**
+ * Several createCategoryDashboardOffset batches seeded as ONE: every batch's patients are created
+ * and tagged together, then uploaded and confirmed in a single pool of SORT_ORDER_UPLOAD_CONCURRENCY,
+ * each patient with its own batch's period and end. Same number of uploads in flight as one batch,
+ * but no batch waits for the previous batch's slowest patient (and its re-uploads) to finish.
+ */
+export async function createCategoryDashboardBatches(
+  batches: CategoryBatchSpec[],
+  clinicId: string,
+  tagId: string,
+  creds: Credentials
+) {
+  const jobs: { p: SeedPatient; end: Date }[] = [];
+  for (const b of batches) {
+    const end = new Date(Date.now() - b.offsetTimeMinutes * 60000);
+    end.setUTCHours(0, 0, 0, 0);
+    const before = jobs.length;
+    for (const key in b.categoryCounts) {
+      const n = b.categoryCounts[key];
+      const slug = sortOrderLookup[key]?.slug ?? "unknown";
+      for (let rank = 0; rank < n; rank++) {
+        const fullName = n > 1 ? `${b.namePrefix}-${slug}-r${rank}` : `${b.namePrefix}-${slug}`;
+        const sp = categorySeedPatient(key, rank, n, b.periodDays, fullName);
+        if (sp) jobs.push({ p: sp, end });
+      }
     }
-  }
-  for (const w of wearPatients) {
-    const { current, previous, note } = wearPatientSeed(w, periodDays);
-    console.log(`  wear patient ${namePrefix}-${w.name}: target ${w.wearPct}% -> ${note}`);
-    seedPatients.push({
-      fullName: `${namePrefix}-${w.name}`,
-      cbgValues: SORT_ORDER_CBG_VALUES,
-      daysPeriod1: previous ?? current,
-      daysPeriod2: current,
-      needsBothPeriods: !!previous,
-    });
-  }
-
-  console.log(`Creating ${seedPatients.length} category patients (${periodDays}-day period, prefix ${namePrefix})`);
-  const patientIds: string[] = [];
-  for (const p of seedPatients) {
-    const payload = {
-      password: "tidepool",
-      birthDate: "2000-01-01",
-      fullName: p.fullName,
-      tags: [],
-      connectDexcom: false,
-    };
-    const patientId = await createPatient.createPatient<typeof payload>(creds, clinicId, payload);
-    if (patientId) {
-      p.patientId = patientId;
-      patientIds.push(patientId);
+    for (const w of b.wearPatients ?? []) {
+      const { current, previous, note } = wearPatientSeed(w, b.periodDays);
+      console.log(`  wear patient ${b.namePrefix}-${w.name}: target ${w.wearPct}% -> ${note}`);
+      jobs.push({
+        p: {
+          fullName: `${b.namePrefix}-${w.name}`,
+          cbgValues: SORT_ORDER_CBG_VALUES,
+          daysPeriod1: previous ?? current,
+          daysPeriod2: current,
+          needsBothPeriods: !!previous,
+        },
+        end,
+      });
     }
+    console.log(`Creating ${jobs.length - before} category patients (${b.periodDays}-day period, prefix ${b.namePrefix})`);
   }
 
-  addTag.addTag(creds, clinicId, patientIds, tagId);
-  await utils.sleep(20000);
-
-  const end = new Date(Date.now() - offsetTimeMinutes * 60000);
-  end.setUTCHours(0, 0, 0, 0);
+  const createdIds = await createAndTagPatients(jobs.map((j) => j.p.fullName), clinicId, tagId, creds);
+  jobs.forEach((j, i) => (j.p.patientId = createdIds[i]));
 
   const pollToken = await sortOrderLogin(creds);
   if (!pollToken) console.log("Could not obtain a poll token; seeding WITHOUT ingestion verification");
 
-  await seedRunPool(seedPatients, SORT_ORDER_UPLOAD_CONCURRENCY, (p) =>
+  await seedRunPool(jobs, SORT_ORDER_UPLOAD_CONCURRENCY, ({ p, end }) =>
     seedUploadAndConfirm(p, end, clinicId, creds, pollToken)
   );
 }
@@ -1967,18 +2008,25 @@ async function uploadDSAAndConfirm(
   // Drop patient never reached the Drop category). Complete = firstData reaches the first upload slot.
   // A CGM re-upload is safe: the CGM summary ignores records at already-present times.
   const session = await dsaLogin(dsaCreds);
-  if (!session) {
-    console.log(`  ⚠ could not log in as the DSA account to confirm ingestion`);
-    return;
-  }
+  if (!session) throw new Error(`DSA ${categoryKey}: could not log in as the account to confirm its upload`);
   const completeBefore = start.getTime() + 5 * 60000;
   const maxReuploads = 4;
   const maxPolls = 72; // safety cap (~6 min at the poll interval)
   let reuploads = 0;
+  let pollsWithoutSummary = 0;
   for (let poll = 0; poll < maxPolls; poll++) {
     await utils.sleep(SORT_ORDER_POLL_INTERVAL_MS);
     const s = await ownCgmSummary(dsaCreds, session);
-    if (!s) continue; // no summary yet
+    if (!s) {
+      // No summary at all: the upload was most likely lost, so upload again.
+      if (++pollsWithoutSummary < SEED_NO_SUMMARY_REUPLOAD_POLLS || reuploads >= maxReuploads) continue;
+      reuploads++;
+      pollsWithoutSummary = 0;
+      console.log(`  re-uploading DSA ${categoryKey} (${reuploads}/${maxReuploads}) — no summary after the upload`);
+      await uploadOnce();
+      continue;
+    }
+    pollsWithoutSummary = 0;
     if (s.firstData && s.firstData.getTime() <= completeBefore) {
       console.log(`  ✓ DSA ${categoryKey} data complete`);
       return;
@@ -1990,6 +2038,7 @@ async function uploadDSAAndConfirm(
     await uploadOnce();
   }
   console.log(`  ⚠ DSA ${categoryKey} STILL incomplete`);
+  throw new Error(`DSA ${categoryKey}: CGM data still incomplete after ${reuploads} re-upload(s)`);
 }
 
 async function dsaLogin(creds: Credentials): Promise<{ token: string; userId: string } | null> {
@@ -2135,27 +2184,10 @@ export async function createSMBGDashboardOffset(
   creds: Credentials,
   interval: number
 ) {
-  let patientIds = [];
   console.log("Creating patients");
-  let counter = 0;
-  for (const key in smbgCounts) {
-    for (let i = 0; i < smbgCounts[key]; i++) {
-      let payload = {
-        password: "tidepool",
-        birthDate: "2000-01-01",
-        fullName: `${key}  ${counter}`,
-        tags: [],
-        connectDexcom: false,
-      };
-      let patientId = await createPatient.createPatient<typeof payload>(creds, clinicId, payload);
-      counter++;
-      if (patientId) {
-        patientIds.push(patientId);
-      }
-    }
-  }
-
-  await addTag.addTag(creds, clinicId, patientIds, tagId);
+  const names: string[] = [];
+  for (const key in smbgCounts) for (let i = 0; i < smbgCounts[key]; i++) names.push(`${key}  ${names.length}`);
+  const patientIds = await createAndTagPatients(names, clinicId, tagId, creds);
 
   // Align to midnight UTC to ensure consistent day counts
   const end = new Date(Date.now() - offsetTimeMinutes * 60000);
@@ -2208,27 +2240,10 @@ export async function createLowAndHighSMBGDashboardOffset(
   tagId: string,
   creds: Credentials
 ) {
-  let patientIds = [];
   console.log("Creating patients");
-  let counter = 0;
-  for (const key in smbgCounts) {
-    for (let i = 0; i < smbgCounts[key]; i++) {
-      let payload = {
-        password: "tidepool",
-        birthDate: "2000-01-01",
-        fullName: `${key}  ${counter}`,
-        tags: [],
-        connectDexcom: false,
-      };
-      let patientId = await createPatient.createPatient<typeof payload>(creds, clinicId, payload);
-      counter++;
-      if (patientId) {
-        patientIds.push(patientId);
-      }
-    }
-  }
-
-  await addTag.addTag(creds, clinicId, patientIds, tagId);
+  const names: string[] = [];
+  for (const key in smbgCounts) for (let i = 0; i < smbgCounts[key]; i++) names.push(`${key}  ${names.length}`);
+  const patientIds = await createAndTagPatients(names, clinicId, tagId, creds);
 
   // Align to midnight UTC (like createSMBGDashboardOffset) so the summary's period window lines up
   // with the uploaded days and the expected record count below is exact.
